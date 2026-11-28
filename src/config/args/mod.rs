@@ -1299,6 +1299,7 @@ impl CLIArgs {
             && self.content_type.is_none()
             && self.website_redirect.is_none()
             && self.expires.is_none()
+            && self.metadata.is_none()
             && self.tagging.is_none()
             && !self.put_last_modified_metadata
         {
