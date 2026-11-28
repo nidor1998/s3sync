@@ -28,11 +28,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncRead, BufReader};
 use tokio_util::io::ReaderStream;
+use tracing::warn;
 
 use crate::Config;
 use crate::config::ClientConfig;
 use crate::storage::checksum::AdditionalChecksum;
 use crate::types::async_callback::AsyncReadWithCallback;
+use crate::types::error::S3syncError;
 use crate::types::token::PipelineCancellationToken;
 use crate::types::{
     AnnotationMap, ObjectChecksum, S3syncObject, SseCustomerKey, StoragePath, SyncStatistics,
@@ -285,6 +287,61 @@ pub fn get_range_from_content_range(get_object_output: &GetObjectOutput) -> Opti
     }
 
     None
+}
+
+/// Verifies that the complete length in the Content-Range of a ranged GetObject response is the
+/// size of the source object that is being transferred.
+///
+/// The source object may be overwritten after it was listed. Then the parts of the object would be
+/// taken from objects of different sizes. A retry compares the object with the same listed size,
+/// so it cannot succeed: a mismatch is a `SourceObjectModified` error, and the object is synced on
+/// the next run.
+/// An unknown complete length (`*`) cannot be verified, so it is accepted.
+pub fn verify_content_range_total_size(
+    key: &str,
+    get_object_output: &GetObjectOutput,
+    expected_total_size: u64,
+) -> Result<()> {
+    let total_size = get_object_output
+        .content_range()
+        .and_then(|content_range| content_range.rsplit_once('/'))
+        .map(|(_, total_size)| total_size.trim());
+    if total_size == Some("*") {
+        return Ok(());
+    }
+
+    if total_size.and_then(|total_size| total_size.parse::<u64>().ok()) == Some(expected_total_size)
+    {
+        return Ok(());
+    }
+
+    warn!(
+        key = key,
+        content_range = get_object_output.content_range(),
+        expected_total_size = expected_total_size,
+        "the source object size does not match the listed size. \
+         the source object was modified after it was listed."
+    );
+    Err(anyhow!(S3syncError::SourceObjectModified))
+}
+
+pub fn verify_content_length(
+    key: &str,
+    get_object_output: &GetObjectOutput,
+    expected_size: u64,
+) -> Result<()> {
+    if get_object_output.content_length() == Some(expected_size as i64) {
+        return Ok(());
+    }
+
+    warn!(
+        key = key,
+        content_length = get_object_output.content_length(),
+        expected_size = expected_size,
+        "the source object size does not match the listed size. \
+         the source object was modified after it was listed."
+    );
+    Err(anyhow!(S3syncError::SourceObjectModified))
 }
 
 pub fn convert_head_to_get_object_output(head_object_output: HeadObjectOutput) -> GetObjectOutput {
@@ -713,6 +770,76 @@ mod tests {
             .content_range("bytes 0-a/67589")
             .build();
         assert_eq!(get_range_from_content_range(&get_object_output), None);
+    }
+
+    #[test]
+    fn verify_content_range_total_size_test() {
+        init_dummy_tracing_subscriber();
+
+        let get_object_output = GetObjectOutput::builder()
+            .content_range("bytes 0-1000/67589")
+            .build();
+        assert!(verify_content_range_total_size("key", &get_object_output, 67589).is_ok());
+
+        // An unknown complete length cannot be verified.
+        let get_object_output = GetObjectOutput::builder()
+            .content_range("bytes 0-1000/*")
+            .build();
+        assert!(verify_content_range_total_size("key", &get_object_output, 67589).is_ok());
+    }
+
+    #[test]
+    fn verify_content_length_test() {
+        init_dummy_tracing_subscriber();
+
+        for (content_length, expected_size) in [(6, 6), (0, 0)] {
+            let get_object_output = GetObjectOutput::builder()
+                .content_length(content_length)
+                .build();
+            verify_content_length("key", &get_object_output, expected_size).unwrap();
+        }
+
+        for get_object_output in [
+            GetObjectOutput::builder().content_length(7).build(),
+            GetObjectOutput::builder().content_length(5).build(),
+            GetObjectOutput::builder().build(),
+        ] {
+            let e = verify_content_length("key", &get_object_output, 6).unwrap_err();
+            assert_eq!(
+                *e.downcast_ref::<S3syncError>().unwrap(),
+                S3syncError::SourceObjectModified
+            );
+        }
+    }
+
+    #[test]
+    fn verify_content_range_total_size_mismatch_is_source_object_modified() {
+        init_dummy_tracing_subscriber();
+
+        for content_range in [
+            "bytes 0-1000/67590",
+            "bytes 0-1000/67588",
+            "bytes 0-1000/",
+            "bytes 0-1000/abc",
+            "bytes 0-1000",
+        ] {
+            let get_object_output = GetObjectOutput::builder()
+                .content_range(content_range)
+                .build();
+            let e = verify_content_range_total_size("key", &get_object_output, 67589).unwrap_err();
+            assert_eq!(
+                *e.downcast_ref::<S3syncError>().unwrap(),
+                S3syncError::SourceObjectModified,
+                "content_range = {content_range}"
+            );
+        }
+
+        let get_object_output = GetObjectOutput::builder().build();
+        let e = verify_content_range_total_size("key", &get_object_output, 67589).unwrap_err();
+        assert_eq!(
+            *e.downcast_ref::<S3syncError>().unwrap(),
+            S3syncError::SourceObjectModified
+        );
     }
 
     #[test]

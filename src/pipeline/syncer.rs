@@ -4,10 +4,10 @@ use crate::pipeline::versioning_info_collector::VersioningInfoCollector;
 use crate::storage::e_tag_verify::{is_multipart_upload_e_tag, normalize_e_tag};
 use crate::storage::{
     convert_head_to_get_object_output, e_tag_verify, get_range_from_content_range,
-    parse_range_header_string,
+    parse_range_header_string, verify_content_length, verify_content_range_total_size,
 };
 use crate::types::SyncStatistics::{SyncComplete, SyncDelete, SyncError, SyncSkip, SyncWarning};
-use crate::types::error::S3syncError;
+use crate::types::error::{S3syncError, is_source_object_modified_error};
 use crate::types::event_callback::{EventData, EventType};
 use crate::types::{
     ANNOTATION_SYNC_REPORT_LOG_NAME, AnnotationMap, METADATA_SYNC_REPORT_LOG_NAME,
@@ -204,6 +204,42 @@ impl ObjectSyncer {
                     .await;
 
                     continue;
+                }
+
+                // A retry compares the object with the same listing, so it cannot succeed. The
+                // modified object is synced on the next run.
+                if is_source_object_modified_error(&e) {
+                    self.base
+                        .send_stats(SyncWarning {
+                            key: key.to_string(),
+                        })
+                        .await;
+                    self.base.set_warning();
+
+                    let message = "the source object was modified after it was listed. skipping. \
+                                   it will be synced on the next run.";
+                    warn!(
+                        worker_index = self.worker_index,
+                        key = key,
+                        error = error,
+                        message
+                    );
+
+                    let mut event_data = EventData::new(EventType::SYNC_WARNING);
+                    event_data.key = Some(object.key().to_string());
+                    event_data.source_version_id = event_source_version_id(&object);
+                    event_data.message = Some(message.to_string());
+                    self.base
+                        .config
+                        .event_manager
+                        .trigger_event(event_data)
+                        .await;
+
+                    if self.base.config.warn_as_error {
+                        return Err(e);
+                    }
+
+                    return Ok(());
                 }
 
                 if is_not_found_error(&e) {
@@ -678,6 +714,11 @@ impl ObjectSyncer {
                             response_end,
                         ));
                     }
+                    verify_content_range_total_size(key, &get_object_output, size as u64)?;
+                } else if !self.base.config.dry_run && !self.base.config.server_side_copy {
+                    // The whole object is downloaded. The target (e.g. local storage) writes
+                    // whatever the source returns, so the body must be the listed object.
+                    verify_content_length(key, &get_object_output, size as u64)?;
                 }
 
                 // Content-Type filtering
@@ -1340,6 +1381,12 @@ impl ObjectSyncer {
     }
 
     async fn handle_put_object_error(&self, key: &str, e: Error) -> Result<()> {
+        // The modified-source branch of sync_object_with_force_retry() records the warning and
+        // emits the event, so do not record it twice.
+        if is_source_object_modified_error(&e) {
+            return Err(e);
+        }
+
         self.base
             .send_stats(SyncWarning {
                 key: key.to_string(),
@@ -3445,7 +3492,7 @@ mod tests {
             .send(S3syncObject::NotVersioning(
                 Object::builder()
                     .set_key(Some("6byte.dat".to_string()))
-                    .size(1)
+                    .size(6)
                     .build(),
             ))
             .await
@@ -4475,6 +4522,252 @@ mod tests {
 
         let not_versioning = S3syncObject::NotVersioning(Object::builder().key("key1").build());
         assert_eq!(event_source_version_id(&not_versioning), None);
+    }
+
+    #[tokio::test]
+    async fn sync_or_delete_object_fails_when_first_chunk_total_size_differs() {
+        init_dummy_tracing_subscriber();
+
+        let source_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let source_path = format!("{}/", source_dir.path().to_str().unwrap());
+        let target_path = format!("{}/", target_dir.path().to_str().unwrap());
+
+        const LISTED_SIZE: usize = 6 * 1024 * 1024;
+        // The source object has been overwritten with a larger object after it was listed.
+        std::fs::write(
+            source_dir.path().join("large.dat"),
+            vec![0u8; LISTED_SIZE + 1],
+        )
+        .unwrap();
+
+        let args = vec![
+            "s3sync",
+            "--allow-both-local-storage",
+            "--multipart-threshold",
+            "5MiB",
+            "--multipart-chunksize",
+            "5MiB",
+            source_path.as_str(),
+            target_path.as_str(),
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let syncer = build_local_object_syncer(config, None).await;
+
+        let object = S3syncObject::NotVersioning(
+            Object::builder()
+                .key("large.dat")
+                .size(LISTED_SIZE as i64)
+                .last_modified(DateTime::from_secs(1))
+                .build(),
+        );
+        let e = syncer
+            .sync_or_delete_object(object, None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            e.downcast_ref::<S3syncError>(),
+            Some(&S3syncError::SourceObjectModified)
+        );
+        assert!(!target_dir.path().join("large.dat").exists());
+    }
+
+    #[tokio::test]
+    async fn sync_object_with_force_retry_skips_modified_source_object_with_warning() {
+        init_dummy_tracing_subscriber();
+
+        const LISTED_SIZE: usize = 6 * 1024 * 1024;
+
+        for warn_as_error in [false, true] {
+            let source_dir = tempfile::tempdir().unwrap();
+            let target_dir = tempfile::tempdir().unwrap();
+            let source_path = format!("{}/", source_dir.path().to_str().unwrap());
+            let target_path = format!("{}/", target_dir.path().to_str().unwrap());
+
+            // The source object has been overwritten with a larger object after it was listed.
+            std::fs::write(
+                source_dir.path().join("large.dat"),
+                vec![0u8; LISTED_SIZE + 1],
+            )
+            .unwrap();
+
+            let mut args = vec![
+                "s3sync",
+                "--allow-both-local-storage",
+                "--multipart-threshold",
+                "5MiB",
+                "--multipart-chunksize",
+                "5MiB",
+                "--force-retry-count",
+                "3",
+                "--force-retry-interval-milliseconds",
+                "1",
+            ];
+            if warn_as_error {
+                args.push("--warn-as-error");
+            }
+            args.extend([source_path.as_str(), target_path.as_str()]);
+            let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+            let syncer = build_local_object_syncer(config, None).await;
+
+            let object = S3syncObject::NotVersioning(
+                Object::builder()
+                    .key("large.dat")
+                    .size(LISTED_SIZE as i64)
+                    .last_modified(DateTime::from_secs(1))
+                    .build(),
+            );
+            let result = syncer.sync_object_with_force_retry(object).await;
+
+            if warn_as_error {
+                assert!(is_source_object_modified_error(&result.unwrap_err()));
+            } else {
+                result.unwrap();
+            }
+            assert!(
+                syncer
+                    .base
+                    .has_warning
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            );
+            assert!(!syncer.base.cancellation_token.is_cancelled());
+            assert!(!target_dir.path().join("large.dat").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_put_object_error_source_object_modified_records_no_warning() {
+        init_dummy_tracing_subscriber();
+
+        let (syncer, has_warning) = create_object_syncer_for_put_object_error_test(false).await;
+
+        // The modified-source branch of sync_object_with_force_retry() records the warning,
+        // so it must not be recorded here as well.
+        let result = syncer
+            .handle_put_object_error("key", anyhow!(S3syncError::SourceObjectModified))
+            .await;
+
+        assert!(is_source_object_modified_error(&result.unwrap_err()));
+        assert!(!has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn sync_object_with_force_retry_skips_whole_download_of_modified_source_object() {
+        init_dummy_tracing_subscriber();
+
+        for warn_as_error in [false, true] {
+            let source_dir = tempfile::tempdir().unwrap();
+            let target_dir = tempfile::tempdir().unwrap();
+            let source_path = format!("{}/", source_dir.path().to_str().unwrap());
+            let target_path = format!("{}/", target_dir.path().to_str().unwrap());
+
+            // The source object grew from 4 to 5 bytes after it was listed. It is below the
+            // multipart threshold, so it is downloaded without a range.
+            std::fs::write(source_dir.path().join("small.dat"), b"12345").unwrap();
+
+            let mut args = vec![
+                "s3sync",
+                "--allow-both-local-storage",
+                "--force-retry-count",
+                "3",
+                "--force-retry-interval-milliseconds",
+                "1",
+            ];
+            if warn_as_error {
+                args.push("--warn-as-error");
+            }
+            args.extend([source_path.as_str(), target_path.as_str()]);
+            let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+            let syncer = build_local_object_syncer(config, None).await;
+
+            let object = S3syncObject::NotVersioning(
+                Object::builder()
+                    .key("small.dat")
+                    .size(4)
+                    .last_modified(DateTime::from_secs(1))
+                    .build(),
+            );
+            let result = syncer.sync_object_with_force_retry(object).await;
+
+            if warn_as_error {
+                assert!(is_source_object_modified_error(&result.unwrap_err()));
+            } else {
+                result.unwrap();
+            }
+            assert!(
+                syncer
+                    .base
+                    .has_warning
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            );
+            assert!(!target_dir.path().join("small.dat").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn sync_object_whole_download_with_listed_size_is_synced() {
+        init_dummy_tracing_subscriber();
+
+        for content in [&b"12345"[..], &b""[..]] {
+            let source_dir = tempfile::tempdir().unwrap();
+            let target_dir = tempfile::tempdir().unwrap();
+            let source_path = format!("{}/", source_dir.path().to_str().unwrap());
+            let target_path = format!("{}/", target_dir.path().to_str().unwrap());
+            std::fs::write(source_dir.path().join("small.dat"), content).unwrap();
+
+            let args = vec![
+                "s3sync",
+                "--allow-both-local-storage",
+                source_path.as_str(),
+                target_path.as_str(),
+            ];
+            let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+            let cancellation_token = create_pipeline_cancellation_token();
+            let (stats_sender, _stats_receiver) = async_channel::unbounded();
+            let StoragePair { source, target } = create_storage_pair(
+                config.clone(),
+                cancellation_token.clone(),
+                stats_sender,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await;
+            let (next_sender, _next_receiver) = async_channel::bounded::<S3syncObject>(1000);
+            let syncer = ObjectSyncer::new(
+                Stage::new(
+                    config,
+                    Some(dyn_clone::clone_box(&*source)),
+                    Some(dyn_clone::clone_box(&*target)),
+                    None,
+                    Some(next_sender),
+                    cancellation_token,
+                    Arc::new(AtomicBool::new(false)),
+                ),
+                0,
+                Arc::new(Mutex::new(SyncStatsReport::default())),
+                None,
+            );
+
+            let object = S3syncObject::NotVersioning(
+                Object::builder()
+                    .key("small.dat")
+                    .size(content.len() as i64)
+                    .last_modified(DateTime::from_secs(1))
+                    .build(),
+            );
+            syncer.sync_object_with_force_retry(object).await.unwrap();
+            assert!(
+                !syncer
+                    .base
+                    .has_warning
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            );
+
+            assert_eq!(
+                std::fs::read(target_dir.path().join("small.dat")).unwrap(),
+                content
+            );
+        }
     }
 
     fn init_dummy_tracing_subscriber() {

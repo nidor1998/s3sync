@@ -54,6 +54,7 @@ use crate::storage::e_tag_verify::{
 };
 use crate::storage::{
     Storage, StorageFactory, StorageTrait, convert_to_buf_byte_stream_with_callback,
+    verify_content_range_total_size,
 };
 use crate::types::SyncStatistics::{ChecksumVerified, ETagVerified, SyncBytes, SyncWarning};
 use crate::types::error::S3syncError;
@@ -849,6 +850,7 @@ impl LocalStorage {
                         )
                         .await
                         .context("get_object() failed.")?;
+                    verify_content_range_total_size(&source_key, &get_object_output, source_size)?;
                     let chunk_content_length = get_object_output.content_length.unwrap() as usize;
                     let body = convert_to_buf_byte_stream_with_callback(
                         get_object_output.body.into_async_read(),
@@ -5296,12 +5298,15 @@ mod tests {
         .await;
 
         const FIRST_CHUNK_SIZE: usize = 4;
-        const CLAIMED_SOURCE_SIZE: u64 = 1028;
+        // The claimed size is the reported size, so that the Content-Range of the part matches it.
+        let claimed_source_size = std::fs::metadata("/sys/devices/system/cpu/online")
+            .unwrap()
+            .len();
         let e = storage
             .put_object(
                 "online",
                 source_storage,
-                CLAIMED_SOURCE_SIZE,
+                claimed_source_size,
                 None,
                 GetObjectOutputBuilder::default()
                     .last_modified(DateTime::from_secs(1))
@@ -5309,7 +5314,7 @@ mod tests {
                     .set_content_range(Some(format!(
                         "bytes 0-{}/{}",
                         FIRST_CHUNK_SIZE - 1,
-                        CLAIMED_SOURCE_SIZE
+                        claimed_source_size
                     )))
                     .body(ByteStream::from(vec![0u8; FIRST_CHUNK_SIZE]))
                     .build(),
@@ -5454,6 +5459,78 @@ mod tests {
 
         let target_data = std::fs::read(target_dir.path().join("large.dat")).unwrap();
         assert_eq!(target_data, source_data);
+    }
+
+    #[tokio::test]
+    async fn put_object_multipart_part_content_range_total_mismatch_is_source_object_modified() {
+        init_dummy_tracing_subscriber();
+
+        let source_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let source_path = format!("{}/", source_dir.path().to_str().unwrap());
+        let target_path = format!("{}/", target_dir.path().to_str().unwrap());
+        let config = build_local_to_local_config(
+            &[
+                "--multipart-chunksize",
+                "5MiB",
+                "--multipart-threshold",
+                "5MiB",
+            ],
+            source_path.as_str(),
+            target_path.as_str(),
+        );
+
+        const CHUNK_SIZE: usize = 5 * 1024 * 1024;
+        const LISTED_SIZE: usize = 10 * 1024 * 1024;
+        // The source object has been overwritten with a larger object after the first chunk.
+        std::fs::write(
+            source_dir.path().join("large.dat"),
+            vec![b'a'; LISTED_SIZE + 1],
+        )
+        .unwrap();
+
+        let storage = create_boxed_storage(
+            &config,
+            config.target.clone(),
+            create_pipeline_cancellation_token(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        let source_storage = create_boxed_storage(
+            &config,
+            config.source.clone(),
+            create_pipeline_cancellation_token(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+
+        let e = storage
+            .put_object(
+                "large.dat",
+                source_storage,
+                LISTED_SIZE as u64,
+                None,
+                GetObjectOutputBuilder::default()
+                    .last_modified(DateTime::from_secs(1))
+                    .content_length(CHUNK_SIZE as i64)
+                    .set_content_range(Some(format!("bytes 0-{}/{}", CHUNK_SIZE - 1, LISTED_SIZE)))
+                    .body(ByteStream::from(vec![b'a'; CHUNK_SIZE]))
+                    .build(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .err()
+            .unwrap();
+
+        assert_eq!(
+            *e.downcast_ref::<S3syncError>().unwrap(),
+            S3syncError::SourceObjectModified
+        );
+        assert!(!target_dir.path().join("large.dat").exists());
     }
 
     #[tokio::test]

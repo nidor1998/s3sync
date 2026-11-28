@@ -30,7 +30,7 @@ use crate::storage::e_tag_verify::{generate_e_tag_hash, is_multipart_upload_e_ta
 use crate::storage::{
     Storage, convert_copy_to_put_object_output, convert_copy_to_upload_part_output,
     convert_to_buf_byte_stream_with_callback, get_range_from_content_range,
-    parse_range_header_string,
+    parse_range_header_string, verify_content_range_total_size,
 };
 use crate::types::SyncStatistics::{ChecksumVerified, ETagVerified, SyncWarning};
 use crate::types::error::S3syncError;
@@ -923,6 +923,12 @@ impl UploadManager {
                             ));
                         }
 
+                        verify_content_range_total_size(
+                            &source_key,
+                            &get_object_output,
+                            source_total_size as u64,
+                        )?;
+
                         let mut body = convert_to_buf_byte_stream_with_callback(
                             get_object_output.body.into_async_read(),
                             source.get_stats_sender().clone(),
@@ -1438,6 +1444,12 @@ impl UploadManager {
                             ));
                         }
 
+                        verify_content_range_total_size(
+                            &source_key,
+                            &get_object_output,
+                            source_total_size as u64,
+                        )?;
+
                         let mut body = convert_to_buf_byte_stream_with_callback(
                             get_object_output.body.into_async_read(),
                             source.get_stats_sender().clone(),
@@ -1813,6 +1825,20 @@ impl UploadManager {
         let full_object_checksum = self.config.full_object_checksum;
 
         let buffer = if !self.config.server_side_copy {
+            // The source object may have been overwritten after it was listed. Then the body is
+            // not the listed object, so it must not be uploaded, even partially. A retry compares
+            // it with the same listed size, so it is not retried.
+            if get_object_output.content_length() != Some(self.source_total_size as i64) {
+                warn!(
+                    key = &key,
+                    content_length = get_object_output.content_length(),
+                    source_total_size = self.source_total_size,
+                    "the source object size does not match the listed size. \
+                     the source object was modified after it was listed."
+                );
+                return Err(anyhow!(S3syncError::SourceObjectModified));
+            }
+
             let mut body = get_object_output.body.into_async_read();
             get_object_output.body = ByteStream::from_static(b"");
 
@@ -2507,6 +2533,7 @@ pub fn get_additional_checksum_from_multipart_upload_result(
 mod tests {
     use super::*;
     use crate::storage::StorageFactory;
+    use crate::storage::s3::fake_s3::{FakeResponse, FakeS3, RecordedRequest};
     use aws_sdk_s3::primitives::DateTime;
     use tracing_subscriber::EnvFilter;
 
@@ -2986,124 +3013,6 @@ mod tests {
         assert!(UploadManager::update_versioning_metadata(get_object_output).is_err());
     }
 
-    // One request received by the fake S3 endpoint.
-    #[derive(Debug, Clone)]
-    struct RecordedRequest {
-        method: String,
-        target: String,
-        headers: std::collections::HashMap<String, String>,
-    }
-
-    impl RecordedRequest {
-        fn header(&self, name: &str) -> Option<&str> {
-            self.headers.get(name).map(|value| value.as_str())
-        }
-    }
-
-    // A minimal S3 endpoint on localhost. It records every request and answers with the status
-    // and the XML body chosen by `respond`, so the requests that UploadManager sends can be
-    // checked without AWS.
-    struct FakeS3 {
-        endpoint_url: String,
-        requests: Arc<Mutex<Vec<RecordedRequest>>>,
-        accept_task: JoinHandle<()>,
-    }
-
-    impl FakeS3 {
-        async fn start(respond: fn(&RecordedRequest) -> (u16, &'static str)) -> Self {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let endpoint_url = format!("http://{}", listener.local_addr().unwrap());
-            let requests = Arc::new(Mutex::new(Vec::new()));
-
-            let recorded_requests = requests.clone();
-            let accept_task = task::spawn(async move {
-                loop {
-                    let (stream, _) = listener.accept().await.unwrap();
-                    let recorded_requests = recorded_requests.clone();
-                    task::spawn(async move {
-                        Self::serve(stream, recorded_requests, respond).await;
-                    });
-                }
-            });
-
-            Self {
-                endpoint_url,
-                requests,
-                accept_task,
-            }
-        }
-
-        // Serves one request per connection.
-        async fn serve(
-            mut stream: tokio::net::TcpStream,
-            recorded_requests: Arc<Mutex<Vec<RecordedRequest>>>,
-            respond: fn(&RecordedRequest) -> (u16, &'static str),
-        ) {
-            use tokio::io::AsyncWriteExt;
-
-            let mut received = Vec::new();
-            let mut buffer = vec![0u8; 64 * 1024];
-            let header_end = loop {
-                if let Some(position) = received.windows(4).position(|window| window == b"\r\n\r\n")
-                {
-                    break position + 4;
-                }
-                let read_size = stream.read(&mut buffer).await.unwrap_or(0);
-                if read_size == 0 {
-                    return;
-                }
-                received.extend_from_slice(&buffer[..read_size]);
-            };
-
-            let header_text = String::from_utf8_lossy(&received[..header_end]).to_string();
-            let mut lines = header_text.split("\r\n");
-            let mut request_line = lines.next().unwrap().split(' ');
-            let request = RecordedRequest {
-                method: request_line.next().unwrap().to_string(),
-                target: request_line.next().unwrap().to_string(),
-                headers: lines
-                    .filter_map(|line| line.split_once(':'))
-                    .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string()))
-                    .collect(),
-            };
-
-            // The body is read to the end, so that the response is not lost by closing a
-            // connection with unread data.
-            let content_length: usize = request
-                .header("content-length")
-                .and_then(|value| value.parse().ok())
-                .unwrap_or(0);
-            let mut body_size = received.len() - header_end;
-            while body_size < content_length {
-                let read_size = stream.read(&mut buffer).await.unwrap_or(0);
-                if read_size == 0 {
-                    break;
-                }
-                body_size += read_size;
-            }
-
-            let (status, body) = respond(&request);
-            recorded_requests.lock().unwrap().push(request);
-
-            let response = format!(
-                "HTTP/1.1 {status} Fake\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes()).await;
-            let _ = stream.shutdown().await;
-        }
-
-        fn requests(&self) -> Vec<RecordedRequest> {
-            self.requests.lock().unwrap().clone()
-        }
-    }
-
-    impl Drop for FakeS3 {
-        fn drop(&mut self) {
-            self.accept_task.abort();
-        }
-    }
-
     const FAKE_S3_SOURCE_E_TAG: &str = "\"0123456789abcdef0123456789abcdef\"";
     const FAKE_S3_TARGET_E_TAG: &str = "\"fedcba9876543210fedcba9876543210\"";
     const FAKE_S3_ERROR_RESPONSE: &str =
@@ -3141,6 +3050,16 @@ mod tests {
         source_total_size: u64,
         if_match: Option<String>,
     ) -> UploadManager {
+        build_fake_s3_upload_manager_with_object_parts(config, source_total_size, if_match, None)
+            .await
+    }
+
+    async fn build_fake_s3_upload_manager_with_object_parts(
+        config: Config,
+        source_total_size: u64,
+        if_match: Option<String>,
+        object_parts: Option<Vec<ObjectPart>>,
+    ) -> UploadManager {
         let cancellation_token = crate::types::token::create_pipeline_cancellation_token();
         let (stats_sender, _) = async_channel::unbounded();
         let has_warning = Arc::new(AtomicBool::new(false));
@@ -3172,7 +3091,7 @@ mod tests {
             cancellation_token,
             stats_sender,
             None,
-            None,
+            object_parts,
             false,
             source,
             "source-key".to_string(),
@@ -3311,6 +3230,187 @@ mod tests {
         let last_request = requests.last().unwrap();
         assert_eq!(last_request.method, "DELETE");
         assert!(last_request.target.contains("uploadId=fake-upload-id"));
+    }
+
+    const MIB5: usize = 5 * 1024 * 1024;
+
+    // Answers PutObject, and multipart upload requests, with success.
+    fn respond_to_upload(request: &RecordedRequest) -> FakeResponse {
+        if request.method == "POST" && request.target.ends_with("?uploads") {
+            return FakeResponse::xml(
+                200,
+                "<InitiateMultipartUploadResult><Bucket>target-bucket</Bucket><Key>target-key</Key>\
+                 <UploadId>fake-upload-id</UploadId></InitiateMultipartUploadResult>",
+            );
+        }
+        if request.method == "POST" {
+            return FakeResponse::xml(
+                200,
+                "<CompleteMultipartUploadResult><Bucket>target-bucket</Bucket><Key>target-key</Key>\
+                 <ETag>&quot;fedcba9876543210fedcba9876543210-2&quot;</ETag></CompleteMultipartUploadResult>",
+            );
+        }
+        if request.method == "DELETE" {
+            return FakeResponse::xml(204, "");
+        }
+
+        FakeResponse::xml(200, "").with_header("ETag", FAKE_S3_TARGET_E_TAG)
+    }
+
+    // Answers a ranged GetObject of the source with the requested range, reporting
+    // `source_object_size` as the complete length of the source object.
+    fn respond_to_ranged_get_object(
+        request: &RecordedRequest,
+        source_object_size: u64,
+        source_e_tag: &str,
+    ) -> FakeResponse {
+        let (start, end) = parse_range_header_string(request.header("range").unwrap()).unwrap();
+        FakeResponse {
+            status: 206,
+            headers: vec![
+                (
+                    "Content-Range".to_string(),
+                    format!("bytes {start}-{end}/{source_object_size}"),
+                ),
+                ("ETag".to_string(), source_e_tag.to_string()),
+                (
+                    "Last-Modified".to_string(),
+                    "Wed, 01 Jan 2025 00:00:00 GMT".to_string(),
+                ),
+            ],
+            body: vec![0u8; (end - start + 1) as usize],
+        }
+    }
+
+    fn build_fake_s3_source_and_target_config(fake_s3: &FakeS3, extra_args: &[&str]) -> Config {
+        let mut args = vec![
+            "--source-endpoint-url",
+            fake_s3.endpoint_url.as_str(),
+            "--source-force-path-style",
+        ];
+        args.extend_from_slice(extra_args);
+        build_fake_s3_config(fake_s3, &args)
+    }
+
+    fn assert_source_object_modified(error: &anyhow::Error) {
+        assert_eq!(
+            error.downcast_ref::<S3syncError>(),
+            Some(&S3syncError::SourceObjectModified),
+            "{error:?}"
+        );
+    }
+
+    fn has_complete_multipart_upload(fake_s3: &FakeS3) -> bool {
+        fake_s3
+            .requests()
+            .iter()
+            .any(|request| request.method == "POST" && request.target.contains("uploadId"))
+    }
+
+    #[tokio::test]
+    async fn singlepart_upload_fails_when_source_is_larger_than_listed() {
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start_with(respond_to_upload).await;
+        let config = build_fake_s3_config(&fake_s3, &[]);
+        // The source object was listed with 4 bytes, but has been overwritten with 5 bytes.
+        let mut upload_manager = build_fake_s3_upload_manager(config, 4, None).await;
+
+        let error = upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(b"data5".to_vec()),
+            )
+            .await
+            .unwrap_err();
+
+        assert_source_object_modified(&error);
+        // Nothing has been uploaded.
+        assert!(fake_s3.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_fails_when_part_content_range_total_differs() {
+        init_dummy_tracing_subscriber();
+
+        const LISTED_SIZE: usize = 2 * MIB5;
+        let fake_s3 = FakeS3::start_with(|request| {
+            if request.method == "GET" {
+                // The source object has been overwritten with a larger object.
+                return respond_to_ranged_get_object(
+                    request,
+                    LISTED_SIZE as u64 + 1,
+                    FAKE_S3_SOURCE_E_TAG,
+                );
+            }
+            respond_to_upload(request)
+        })
+        .await;
+        let config = build_fake_s3_source_and_target_config(
+            &fake_s3,
+            &[
+                "--multipart-threshold",
+                "5MiB",
+                "--multipart-chunksize",
+                "5MiB",
+            ],
+        );
+        let mut upload_manager =
+            build_fake_s3_upload_manager(config, LISTED_SIZE as u64, None).await;
+
+        let error = upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(vec![0u8; MIB5]),
+            )
+            .await
+            .unwrap_err();
+
+        assert_source_object_modified(&error);
+        assert!(!has_complete_multipart_upload(&fake_s3));
+    }
+
+    #[tokio::test]
+    async fn auto_chunksize_upload_fails_when_part_content_range_total_differs() {
+        init_dummy_tracing_subscriber();
+
+        const LISTED_SIZE: usize = 2 * MIB5;
+        const SOURCE_MULTIPART_E_TAG: &str = "\"0123456789abcdef0123456789abcdef-2\"";
+        let fake_s3 = FakeS3::start_with(|request| {
+            if request.method == "GET" {
+                return respond_to_ranged_get_object(
+                    request,
+                    LISTED_SIZE as u64 + 1,
+                    SOURCE_MULTIPART_E_TAG,
+                );
+            }
+            respond_to_upload(request)
+        })
+        .await;
+        let config = build_fake_s3_source_and_target_config(&fake_s3, &["--auto-chunksize"]);
+        let object_parts = vec![
+            ObjectPart::builder().size(MIB5 as i64).build(),
+            ObjectPart::builder().size(MIB5 as i64).build(),
+        ];
+        let mut upload_manager = build_fake_s3_upload_manager_with_object_parts(
+            config,
+            LISTED_SIZE as u64,
+            None,
+            Some(object_parts),
+        )
+        .await;
+
+        let mut first_chunk = build_source_get_object_output(vec![0u8; MIB5]);
+        first_chunk.e_tag = Some(SOURCE_MULTIPART_E_TAG.to_string());
+        let error = upload_manager
+            .upload("target-bucket", "target-key", first_chunk)
+            .await
+            .unwrap_err();
+
+        assert_source_object_modified(&error);
+        assert!(!has_complete_multipart_upload(&fake_s3));
     }
 
     fn init_dummy_tracing_subscriber() {
