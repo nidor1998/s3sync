@@ -135,9 +135,61 @@ pub async fn create_temp_file_from_key(path: &Path, key: &str) -> Result<NamedTe
     create_directory_if_necessary(path, key).await?;
 
     let temp_directory_path = key_to_directory_without_filename(path.to_path_buf(), key);
+    // NamedTempFile is created with 0o600, so the content being downloaded is never readable by
+    // others. The final mode is applied by persist_temp_file() just before the rename.
     let file =
         NamedTempFile::new_in(temp_directory_path).context("NamedTempFile::new_in failed.")?;
     Ok(file)
+}
+
+/// Moves the temporary file to `real_path`.
+///
+/// The temporary file is 0o600 while it is written and verified. On Unix, just before the rename,
+/// it gets its final mode:
+/// - when an existing regular file is overwritten, its permission bits (except
+///   setuid/setgid/sticky), so that overwriting never loosens or tightens access that was set on
+///   it;
+/// - otherwise, the mode that any new file created in that directory gets (0o666 restricted by
+///   the umask, or by a default ACL).
+pub fn persist_temp_file(temp_file: NamedTempFile, real_path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = match std::fs::symlink_metadata(real_path) {
+            Ok(metadata) if metadata.is_file() => metadata.permissions().mode() & 0o777,
+            _ => new_file_mode_in(temp_file.path().parent().unwrap_or(Path::new(".")))?,
+        };
+        temp_file
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(mode))
+            .context("std::fs::File::set_permissions() failed.")?;
+    }
+
+    temp_file.persist(real_path)?;
+    Ok(())
+}
+
+/// Returns the mode that a new file created with 0o666 in `directory` gets.
+///
+/// The umask cannot be read without setting it (umask(2)), which is process-wide and would
+/// affect files that other threads create meanwhile. So an empty probe file is created instead,
+/// and the kernel applies the umask (or the directory's default ACL) to it like to any new file.
+/// The probe never holds any data.
+#[cfg(unix)]
+fn new_file_mode_in(directory: &Path) -> Result<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    let probe = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o666))
+        .tempfile_in(directory)
+        .context("tempfile::Builder::tempfile_in failed.")?;
+    let mode = probe
+        .as_file()
+        .metadata()
+        .context("std::fs::File::metadata() failed.")?
+        .permissions()
+        .mode()
+        & 0o777;
+    Ok(mode)
 }
 
 pub async fn create_directory_hierarchy_from_key(path: PathBuf, key: &str) -> Result<bool> {
@@ -364,6 +416,45 @@ mod tests {
         create_temp_file_from_key(Path::new("playground/"), "tempdir/filename")
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn create_temp_file_from_key_is_private_until_persisted() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        init_dummy_tracing_subscriber();
+
+        let dir = tempfile::tempdir().unwrap();
+        let mode_of = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+
+        // The content being downloaded must never be readable by others, whatever the final mode.
+        let mut temp_file = create_temp_file_from_key(dir.path(), "new.dat")
+            .await
+            .unwrap();
+        assert_eq!(mode_of(temp_file.path()), 0o600);
+        temp_file.write_all(b"data").unwrap();
+        assert_eq!(mode_of(temp_file.path()), 0o600);
+
+        // A new file gets the mode that any new file in that directory gets.
+        let real_path = dir.path().join("new.dat");
+        persist_temp_file(temp_file, &real_path).unwrap();
+        let reference_path = dir.path().join("reference");
+        std::fs::File::create(&reference_path).unwrap();
+        assert_eq!(mode_of(&real_path), mode_of(&reference_path));
+
+        // An existing file keeps its mode (without setuid/setgid/sticky).
+        let existing_path = dir.path().join("existing.dat");
+        std::fs::write(&existing_path, b"old").unwrap();
+        std::fs::set_permissions(&existing_path, std::fs::Permissions::from_mode(0o4640)).unwrap();
+        let temp_file = create_temp_file_from_key(dir.path(), "existing.dat")
+            .await
+            .unwrap();
+        assert_eq!(mode_of(temp_file.path()), 0o600);
+        persist_temp_file(temp_file, &existing_path).unwrap();
+        assert_eq!(mode_of(&existing_path), 0o640);
+        assert_eq!(std::fs::read(&existing_path).unwrap(), b"");
     }
 
     #[tokio::test]

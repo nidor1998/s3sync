@@ -764,7 +764,7 @@ impl LocalStorage {
         .await?;
 
         let real_path = fs_util::key_to_file_path(self.path.to_path_buf(), key);
-        temp_file.persist(&real_path)?;
+        fs_util::persist_temp_file(temp_file, &real_path)?;
 
         fs_util::set_last_modified(self.path.to_path_buf(), key, seconds, nanos)?;
 
@@ -1128,7 +1128,7 @@ impl LocalStorage {
         .await?;
 
         let real_path = fs_util::key_to_file_path(self.path.to_path_buf(), key);
-        temp_file.persist(&real_path)?;
+        fs_util::persist_temp_file(temp_file, &real_path)?;
 
         fs_util::set_last_modified(
             self.path.to_path_buf(),
@@ -6099,6 +6099,159 @@ mod tests {
 
         let target_data = std::fs::read(target_dir.path().join("large.dat")).unwrap();
         assert_eq!(target_data, source_data);
+    }
+
+    // Returns the mode that a newly created file gets under the current umask.
+    #[cfg(target_family = "unix")]
+    fn new_file_mode_under_umask(dir: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+
+        let reference_path = dir.join("umask_reference");
+        std::fs::File::create(&reference_path).unwrap();
+        let mode = std::fs::metadata(&reference_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        std::fs::remove_file(&reference_path).unwrap();
+        mode
+    }
+
+    #[cfg(target_family = "unix")]
+    async fn put_test_object(source_dir: &Path, target_dir: &Path, key: &str, multipart: bool) {
+        let source_path = format!("{}/", source_dir.to_str().unwrap());
+        let target_path = format!("{}/", target_dir.to_str().unwrap());
+        let config = build_local_to_local_config(
+            &[
+                "--multipart-chunksize",
+                "5MiB",
+                "--multipart-threshold",
+                "5MiB",
+            ],
+            source_path.as_str(),
+            target_path.as_str(),
+        );
+
+        const CHUNK_SIZE: usize = 5 * 1024 * 1024;
+        let source_size = if multipart { CHUNK_SIZE * 2 } else { 4 };
+        let source_data = vec![b'a'; source_size];
+        std::fs::write(source_dir.join(key), &source_data).unwrap();
+
+        let storage = create_boxed_storage(
+            &config,
+            config.target.clone(),
+            create_pipeline_cancellation_token(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        let source_storage = create_boxed_storage(
+            &config,
+            config.source.clone(),
+            create_pipeline_cancellation_token(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+
+        let get_object_output = if multipart {
+            GetObjectOutputBuilder::default()
+                .last_modified(DateTime::from_secs(1))
+                .content_length(CHUNK_SIZE as i64)
+                .set_content_range(Some(format!("bytes 0-{}/{}", CHUNK_SIZE - 1, source_size)))
+                .body(ByteStream::from(vec![b'a'; CHUNK_SIZE]))
+                .build()
+        } else {
+            GetObjectOutputBuilder::default()
+                .last_modified(DateTime::from_secs(1))
+                .content_length(source_size as i64)
+                .body(ByteStream::from(source_data.clone()))
+                .build()
+        };
+
+        storage
+            .put_object(
+                key,
+                source_storage,
+                source_size as u64,
+                None,
+                get_object_output,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(target_dir.join(key)).unwrap(), source_data);
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn put_object_new_file_mode_follows_umask() {
+        init_dummy_tracing_subscriber();
+
+        use std::os::unix::fs::PermissionsExt;
+
+        let source_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let expected_mode = new_file_mode_under_umask(target_dir.path());
+
+        for (key, multipart) in [("single.dat", false), ("multipart.dat", true)] {
+            put_test_object(source_dir.path(), target_dir.path(), key, multipart).await;
+
+            let mode = std::fs::metadata(target_dir.path().join(key))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, expected_mode, "key={key}");
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn put_object_overwrite_preserves_file_mode() {
+        init_dummy_tracing_subscriber();
+
+        use std::os::unix::fs::PermissionsExt;
+
+        let source_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+
+        for (key, multipart) in [("single.dat", false), ("multipart.dat", true)] {
+            // The setuid bit is not carried over to the new content.
+            for (existing_mode, expected_mode) in [
+                (0o640, 0o640),
+                (0o604, 0o604),
+                (0o444, 0o444),
+                (0o4755, 0o755),
+            ] {
+                let target_file = target_dir.path().join(key);
+                std::fs::write(&target_file, b"old").unwrap();
+                std::fs::set_permissions(
+                    &target_file,
+                    std::fs::Permissions::from_mode(existing_mode),
+                )
+                .unwrap();
+
+                put_test_object(source_dir.path(), target_dir.path(), key, multipart).await;
+
+                let mode = std::fs::metadata(&target_file)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777;
+                assert_eq!(
+                    mode, expected_mode,
+                    "key={key}, existing_mode={existing_mode:o}"
+                );
+
+                std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o644))
+                    .unwrap();
+                std::fs::remove_file(&target_file).unwrap();
+            }
+        }
     }
 
     #[tokio::test]
