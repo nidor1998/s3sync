@@ -62,10 +62,11 @@ impl ObjectDeleter {
                     match recv_result {
                         Ok(object) => {
                             // The delete operation is an async function, so we increase the counter before calling it.
-                            self.delete_counter.fetch_add(1, Ordering::SeqCst);
-
-                            let deleted_count = self.delete_counter.load(Ordering::SeqCst);
-                            if self.base.config.max_delete.is_some() && deleted_count >= self.base.config.max_delete.unwrap() {
+                            // Use this worker's own count, not a later load that other workers
+                            // may have advanced. Allow exactly max_delete deletions; refuse the
+                            // (max_delete + 1)th.
+                            let deleted_count = self.delete_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                            if self.base.config.max_delete.is_some() && deleted_count > self.base.config.max_delete.unwrap() {
                                 self.base.send_stats(SyncWarning {
                                     key: object.key().to_string().to_string()}).await;
                                 self.base.set_warning();
@@ -573,6 +574,100 @@ mod tests {
         let deleter = ObjectDeleter::new(stage, 0, None, Arc::new(AtomicU64::new(0)));
 
         assert!(deleter.delete_target().await.is_ok());
+    }
+
+    // Runs a deleter with --max-delete over `file_count` existing target files and returns
+    // (remaining file count, cancelled, has_warning).
+    async fn run_deleter_with_max_delete(
+        max_delete: &str,
+        file_count: usize,
+    ) -> (usize, bool, bool) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target_path = temp_dir.path().to_str().unwrap();
+
+        let args = vec![
+            "s3sync",
+            "--allow-both-local-storage",
+            "--delete",
+            "--max-delete",
+            max_delete,
+            "./test_data/source/dir1/",
+            target_path,
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+
+        let (sender, receiver) = async_channel::bounded::<S3syncObject>(1000);
+        for i in 0..file_count {
+            let key = format!("to_delete_{i}.dat");
+            tokio::fs::write(temp_dir.path().join(&key), b"data12")
+                .await
+                .unwrap();
+            sender
+                .send(S3syncObject::NotVersioning(
+                    Object::builder()
+                        .key(key)
+                        .size(6)
+                        .last_modified(DateTime::from_secs(1))
+                        .build(),
+                ))
+                .await
+                .unwrap();
+        }
+        sender.close();
+
+        let (next_sender, _next_receiver) = async_channel::bounded::<S3syncObject>(1000);
+        let cancellation_token = create_pipeline_cancellation_token();
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let (stats_sender, _stats_receiver) = async_channel::unbounded();
+        let StoragePair { source, target } = create_storage_pair(
+            config.clone(),
+            cancellation_token.clone(),
+            stats_sender,
+            has_warning.clone(),
+        )
+        .await;
+        let _ = source;
+        let stage = Stage::new(
+            config,
+            None,
+            Some(target),
+            Some(receiver),
+            Some(next_sender),
+            cancellation_token.clone(),
+            has_warning.clone(),
+        );
+        let deleter = ObjectDeleter::new(stage, 0, None, Arc::new(AtomicU64::new(0)));
+
+        assert!(deleter.delete_target().await.is_ok());
+
+        let remaining = std::fs::read_dir(temp_dir.path()).unwrap().count();
+        (
+            remaining,
+            cancellation_token.is_cancelled(),
+            has_warning.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn max_delete_allows_exactly_max_delete_objects() {
+        init_dummy_tracing_subscriber();
+
+        // --max-delete 2 with 3 candidates: exactly 2 are deleted, the 3rd is refused.
+        let (remaining, cancelled, has_warning) = run_deleter_with_max_delete("2", 3).await;
+        assert_eq!(remaining, 1);
+        assert!(cancelled);
+        assert!(has_warning);
+    }
+
+    #[tokio::test]
+    async fn max_delete_one_deletes_one_object() {
+        init_dummy_tracing_subscriber();
+
+        // --max-delete 1 with 1 candidate: the object is deleted and the limit is not exceeded.
+        let (remaining, cancelled, has_warning) = run_deleter_with_max_delete("1", 1).await;
+        assert_eq!(remaining, 0);
+        assert!(!cancelled);
+        assert!(!has_warning);
     }
 
     fn init_dummy_tracing_subscriber() {
