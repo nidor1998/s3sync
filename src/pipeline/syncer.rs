@@ -1751,6 +1751,16 @@ impl ObjectSyncer {
                     return Err(anyhow!("failed to get object attributes information."));
                 }
 
+                // A single-part object has no object parts. Like below, auto-chunksize still
+                // needs the object parts, and the whole object is the only part.
+                if object_parts.is_empty() && self.base.config.transfer_config.auto_chunksize {
+                    return Ok(Some(vec![
+                        ObjectPartBuilder::default()
+                            .size(first_chunk_content_length)
+                            .build(),
+                    ]));
+                }
+
                 if self.base.config.transfer_config.auto_chunksize
                     && object_parts[0].size.unwrap() != first_chunk_content_length
                 {
@@ -4500,6 +4510,66 @@ mod tests {
 
         let not_versioning = S3syncObject::NotVersioning(Object::builder().key("key1").build());
         assert_eq!(event_source_version_id(&not_versioning), None);
+    }
+
+    #[tokio::test]
+    async fn get_object_parts_if_necessary_single_part_without_parts_attributes() {
+        use crate::storage::s3::fake_s3::FakeS3;
+
+        init_dummy_tracing_subscriber();
+
+        // GetObjectAttributes returns no object parts, as it does for a single-part object.
+        let fake_s3 = FakeS3::start(|_| {
+            (
+                200,
+                "<GetObjectAttributesResponse></GetObjectAttributesResponse>",
+            )
+        })
+        .await;
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_path = format!("{}/", target_dir.path().to_str().unwrap());
+        let args = vec![
+            "s3sync",
+            "--source-access-key",
+            "source_access_key",
+            "--source-secret-access-key",
+            "source_secret_access_key",
+            "--source-region",
+            "us-east-1",
+            "--source-endpoint-url",
+            fake_s3.endpoint_url.as_str(),
+            "--source-force-path-style",
+            "--aws-max-attempts",
+            "1",
+            "--auto-chunksize",
+            "s3://source-bucket",
+            target_path.as_str(),
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let syncer = build_local_object_syncer(config, None).await;
+
+        const SIZE: i64 = 6 * 1024 * 1024;
+        let range = format!("bytes 0-{}/{}", SIZE - 1, SIZE);
+        // The final checksum is unknown, e.g. because HeadObject failed, so it is not
+        // recognized as a full object checksum.
+        let object_parts = syncer
+            .get_object_parts_if_necessary(
+                "key",
+                None,
+                Some("\"0123456789abcdef0123456789abcdef\""),
+                SIZE,
+                Some(&[ChecksumAlgorithm::Sha256]),
+                false,
+                Some(range.as_str()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(object_parts.len(), 1);
+        assert_eq!(object_parts[0].size(), Some(SIZE));
+        assert_eq!(fake_s3.requests().len(), 1);
     }
 
     #[tokio::test]
