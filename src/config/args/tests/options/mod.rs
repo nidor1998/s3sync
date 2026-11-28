@@ -46,6 +46,8 @@ mod include_content_type_regex;
 mod include_metadata_regex;
 mod include_tag_regex;
 mod lua_callback_timeout_milliseconds;
+#[cfg(feature = "lua_support")]
+mod lua_vm_memory_limit;
 mod max_keys;
 mod metadata;
 mod no_guess_mime_type;
