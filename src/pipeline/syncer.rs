@@ -3,8 +3,8 @@ use crate::pipeline::head_object_checker::HeadObjectChecker;
 use crate::pipeline::versioning_info_collector::VersioningInfoCollector;
 use crate::storage::e_tag_verify::{is_multipart_upload_e_tag, normalize_e_tag};
 use crate::storage::{
-    convert_head_to_get_object_output, e_tag_verify, get_range_from_content_range,
-    parse_range_header_string, verify_content_length, verify_content_range_total_size,
+    convert_head_to_get_object_output, e_tag_verify, verify_content_length,
+    verify_ranged_get_object_output,
 };
 use crate::types::SyncStatistics::{SyncComplete, SyncDelete, SyncError, SyncSkip, SyncWarning};
 use crate::types::error::{S3syncError, is_source_object_modified_error};
@@ -690,31 +690,8 @@ impl ObjectSyncer {
         let mut is_callback_cancelled = false;
         match get_object_output {
             Ok(get_object_output) => {
-                if range.is_some() {
-                    if get_object_output.content_range().is_none() {
-                        error!("get_object() returned no content range. This is unexpected.");
-                        return Err(anyhow!(
-                            "get_object() returned no content range. This is unexpected. key={}.",
-                            key
-                        ));
-                    }
-                    let (request_start, request_end) =
-                        parse_range_header_string(&range.clone().unwrap())
-                            .context("failed to parse request range header")?;
-                    let (response_start, response_end) =
-                        get_range_from_content_range(&get_object_output)
-                            .context("get_object() returned no content range")?;
-                    if (request_start != response_start) || (request_end != response_end) {
-                        return Err(anyhow!(
-                            "get_object() returned unexpected content range. \
-                            expected: {}-{}, actual: {}-{}",
-                            request_start,
-                            request_end,
-                            response_start,
-                            response_end,
-                        ));
-                    }
-                    verify_content_range_total_size(key, &get_object_output, size as u64)?;
+                if let Some(range) = range.as_deref() {
+                    verify_ranged_get_object_output(key, range, &get_object_output, size as u64)?;
                 } else if !self.base.config.dry_run && !self.base.config.server_side_copy {
                     // The whole object is downloaded. The target (e.g. local storage) writes
                     // whatever the source returns, so the body must be the listed object.
@@ -4569,6 +4546,57 @@ mod tests {
         assert_eq!(
             e.downcast_ref::<S3syncError>(),
             Some(&S3syncError::SourceObjectModified)
+        );
+        assert!(!target_dir.path().join("large.dat").exists());
+    }
+
+    #[tokio::test]
+    async fn sync_or_delete_object_fails_when_local_source_shrunk_below_first_chunk() {
+        init_dummy_tracing_subscriber();
+
+        let source_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let source_path = format!("{}/", source_dir.path().to_str().unwrap());
+        let target_path = format!("{}/", target_dir.path().to_str().unwrap());
+
+        const LISTED_SIZE: usize = 6 * 1024 * 1024;
+        // The source file has been overwritten with a file that is smaller than the first
+        // chunk (5 MiB) after it was listed.
+        std::fs::write(
+            source_dir.path().join("large.dat"),
+            vec![0u8; 3 * 1024 * 1024],
+        )
+        .unwrap();
+
+        let args = vec![
+            "s3sync",
+            "--allow-both-local-storage",
+            "--multipart-threshold",
+            "5MiB",
+            "--multipart-chunksize",
+            "5MiB",
+            source_path.as_str(),
+            target_path.as_str(),
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let syncer = build_local_object_syncer(config, None).await;
+
+        let object = S3syncObject::NotVersioning(
+            Object::builder()
+                .key("large.dat")
+                .size(LISTED_SIZE as i64)
+                .last_modified(DateTime::from_secs(1))
+                .build(),
+        );
+        let e = syncer
+            .sync_or_delete_object(object, None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            e.downcast_ref::<S3syncError>(),
+            Some(&S3syncError::SourceObjectModified),
+            "{e:?}"
         );
         assert!(!target_dir.path().join("large.dat").exists());
     }

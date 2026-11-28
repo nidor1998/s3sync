@@ -1506,15 +1506,33 @@ impl StorageTrait for LocalStorage {
         let content_range;
         if range.is_some() {
             let file_range = storage::parse_range_header(&range.unwrap())?;
-            body = Some(
-                ByteStream::read_from()
-                    .path(path.clone())
-                    .offset(file_range.offset)
-                    .length(Length::Exact(file_range.size))
-                    .buffer_size(self.config.transfer_config.multipart_chunksize as usize)
-                    .build()
-                    .await?,
-            );
+            let byte_stream = ByteStream::read_from()
+                .path(path.clone())
+                .offset(file_range.offset)
+                .length(Length::Exact(file_range.size))
+                .buffer_size(self.config.transfer_config.multipart_chunksize as usize)
+                .build()
+                .await;
+            body = match byte_stream {
+                Ok(byte_stream) => Some(byte_stream),
+                Err(e) => {
+                    // The ranges are computed from the listed size, so a range past the end of
+                    // the file means that the file has shrunk after it was listed.
+                    let file_size = fs_util::get_file_size(&path).await?;
+                    if file_range.offset + file_range.size > file_size {
+                        warn!(
+                            key = key,
+                            file_size = file_size,
+                            range_offset = file_range.offset,
+                            range_size = file_range.size,
+                            "the requested range is past the end of the file. \
+                             the source object was modified after it was listed."
+                        );
+                        return Err(anyhow!(S3syncError::SourceObjectModified));
+                    }
+                    return Err(e.into());
+                }
+            };
             // For performance, if the range is specified, we need to calculate the checksum only if the offset is 0.
             need_checksum = file_range.offset == 0;
             content_length = file_range.size as i64;
@@ -2786,6 +2804,77 @@ mod tests {
         }
 
         assert!(get_object_result.content_range.is_none());
+    }
+
+    #[tokio::test]
+    async fn get_object_range_past_end_of_shrunk_file_is_source_object_modified() {
+        init_dummy_tracing_subscriber();
+
+        let target_dir = tempfile::tempdir().unwrap();
+        // The file was listed larger, but has shrunk to 10 bytes.
+        std::fs::write(target_dir.path().join("shrunk.dat"), vec![0u8; 10]).unwrap();
+        let target_path = format!("{}/", target_dir.path().to_str().unwrap());
+
+        let args = vec![
+            "s3sync",
+            "--source-access-key",
+            "dummy_access_key",
+            "--source-secret-access-key",
+            "dummy_secret_access_key",
+            "s3://dummy-bucket",
+            target_path.as_str(),
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let (stats_sender, _) = async_channel::unbounded();
+
+        let storage = LocalStorageFactory::create(
+            config.clone(),
+            config.target.clone(),
+            create_pipeline_cancellation_token(),
+            stats_sender,
+            config.target_client_config.clone(),
+            None,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+
+        // The range ends past the end of the file, and the range starts past the end of the file.
+        for range in ["bytes=0-19", "bytes=20-29"] {
+            let e = storage
+                .get_object(
+                    "shrunk.dat",
+                    None,
+                    None,
+                    Some(range.to_string()),
+                    None,
+                    SseCustomerKey { key: None },
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                e.downcast_ref::<S3syncError>(),
+                Some(&S3syncError::SourceObjectModified),
+                "range = {range}, {e:?}"
+            );
+        }
+
+        // A range inside the file is still served.
+        storage
+            .get_object(
+                "shrunk.dat",
+                None,
+                None,
+                Some("bytes=0-9".to_string()),
+                None,
+                SseCustomerKey { key: None },
+                None,
+            )
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

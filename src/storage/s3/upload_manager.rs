@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
 use tokio::task;
 use tokio::task::JoinHandle;
-use tracing::{debug, error, trace, warn};
+use tracing::{debug, trace, warn};
 
 use crate::config::Config;
 use crate::storage;
@@ -29,8 +29,7 @@ use crate::storage::checksum::AdditionalChecksum;
 use crate::storage::e_tag_verify::{generate_e_tag_hash, is_multipart_upload_e_tag};
 use crate::storage::{
     Storage, convert_copy_to_put_object_output, convert_copy_to_upload_part_output,
-    convert_to_buf_byte_stream_with_callback, get_range_from_content_range,
-    parse_range_header_string, verify_content_range_total_size,
+    convert_to_buf_byte_stream_with_callback, verify_ranged_get_object_output,
 };
 use crate::types::SyncStatistics::{ChecksumVerified, ETagVerified, SyncWarning};
 use crate::types::error::S3syncError;
@@ -900,31 +899,9 @@ impl UploadManager {
                             .context("source.get_object() failed.")?;
                         upload_size = get_object_output.content_length().unwrap();
 
-                        if get_object_output.content_range().is_none() {
-                            error!("get_object() returned no content range. This is unexpected.");
-                            return Err(anyhow!(
-                                "get_object() returned no content range. This is unexpected. key={}.",
-                                target_key
-                            ));
-                        }
-                        let (request_start, request_end) = parse_range_header_string(&range)
-                            .context("failed to parse request range header")?;
-                        let (response_start, response_end) =
-                            get_range_from_content_range(&get_object_output)
-                                .context("get_object() returned no content range")?;
-                        if (request_start != response_start) || (request_end != response_end) {
-                            return Err(anyhow!(
-                                "get_object() returned unexpected content range. \
-                                expected: {}-{}, actual: {}-{}",
-                                request_start,
-                                request_end,
-                                response_start,
-                                response_end,
-                            ));
-                        }
-
-                        verify_content_range_total_size(
+                        verify_ranged_get_object_output(
                             &source_key,
+                            &range,
                             &get_object_output,
                             source_total_size as u64,
                         )?;
@@ -1419,33 +1396,9 @@ impl UploadManager {
                             .context("source.get_object() failed.")?;
                         upload_size = get_object_output.content_length().unwrap();
 
-                        if get_object_output.content_range().is_none() {
-                            error!(
-                                "get_object() - auto-chunksize returned no content range. This is unexpected."
-                            );
-                            return Err(anyhow!(
-                                "get_object() returned no content range. This is unexpected. key={}.",
-                                target_key
-                            ));
-                        }
-                        let (request_start, request_end) = parse_range_header_string(&range)
-                            .context("failed to parse request range header")?;
-                        let (response_start, response_end) =
-                            get_range_from_content_range(&get_object_output)
-                                .context("get_object() returned no content range")?;
-                        if (request_start != response_start) || (request_end != response_end) {
-                            return Err(anyhow!(
-                                "get_object() - auto-chunksize returned unexpected content range. \
-                                expected: {}-{}, actual: {}-{}",
-                                request_start,
-                                request_end,
-                                response_start,
-                                response_end,
-                            ));
-                        }
-
-                        verify_content_range_total_size(
+                        verify_ranged_get_object_output(
                             &source_key,
+                            &range,
                             &get_object_output,
                             source_total_size as u64,
                         )?;
@@ -2533,6 +2486,7 @@ pub fn get_additional_checksum_from_multipart_upload_result(
 mod tests {
     use super::*;
     use crate::storage::StorageFactory;
+    use crate::storage::parse_range_header_string;
     use crate::storage::s3::fake_s3::{FakeResponse, FakeS3, RecordedRequest};
     use aws_sdk_s3::primitives::DateTime;
     use tracing_subscriber::EnvFilter;
@@ -3383,6 +3337,149 @@ mod tests {
                 return respond_to_ranged_get_object(
                     request,
                     LISTED_SIZE as u64 + 1,
+                    SOURCE_MULTIPART_E_TAG,
+                );
+            }
+            respond_to_upload(request)
+        })
+        .await;
+        let config = build_fake_s3_source_and_target_config(&fake_s3, &["--auto-chunksize"]);
+        let object_parts = vec![
+            ObjectPart::builder().size(MIB5 as i64).build(),
+            ObjectPart::builder().size(MIB5 as i64).build(),
+        ];
+        let mut upload_manager = build_fake_s3_upload_manager_with_object_parts(
+            config,
+            LISTED_SIZE as u64,
+            None,
+            Some(object_parts),
+        )
+        .await;
+
+        let mut first_chunk = build_source_get_object_output(vec![0u8; MIB5]);
+        first_chunk.e_tag = Some(SOURCE_MULTIPART_E_TAG.to_string());
+        let error = upload_manager
+            .upload("target-bucket", "target-key", first_chunk)
+            .await
+            .unwrap_err();
+
+        assert_source_object_modified(&error);
+        assert!(!has_complete_multipart_upload(&fake_s3));
+    }
+
+    // Answers a ranged GetObject of a source object that has shrunk to `source_object_size`
+    // after it was listed, as S3 does: the range is truncated to the new size, or is not
+    // satisfiable when it starts past the new end.
+    fn respond_to_ranged_get_object_of_shrunk_source(
+        request: &RecordedRequest,
+        source_object_size: u64,
+        source_e_tag: &str,
+    ) -> FakeResponse {
+        let (start, end) = parse_range_header_string(request.header("range").unwrap()).unwrap();
+        if start >= source_object_size {
+            return FakeResponse::xml(
+                416,
+                "<Error><Code>InvalidRange</Code>\
+                 <Message>The requested range is not satisfiable</Message></Error>",
+            )
+            .with_header("Content-Range", &format!("bytes */{source_object_size}"));
+        }
+
+        let end = end.min(source_object_size - 1);
+        FakeResponse {
+            status: 206,
+            headers: vec![
+                (
+                    "Content-Range".to_string(),
+                    format!("bytes {start}-{end}/{source_object_size}"),
+                ),
+                ("ETag".to_string(), source_e_tag.to_string()),
+                (
+                    "Last-Modified".to_string(),
+                    "Wed, 01 Jan 2025 00:00:00 GMT".to_string(),
+                ),
+            ],
+            body: vec![0u8; (end - start + 1) as usize],
+        }
+    }
+
+    async fn multipart_upload_of_shrunk_source(shrunk_size: u64) -> (anyhow::Error, FakeS3) {
+        const LISTED_SIZE: usize = 3 * MIB5;
+        let fake_s3 = FakeS3::start_with(move |request| {
+            if request.method == "GET" {
+                return respond_to_ranged_get_object_of_shrunk_source(
+                    request,
+                    shrunk_size,
+                    FAKE_S3_SOURCE_E_TAG,
+                );
+            }
+            respond_to_upload(request)
+        })
+        .await;
+        let config = build_fake_s3_source_and_target_config(
+            &fake_s3,
+            &[
+                "--multipart-threshold",
+                "5MiB",
+                "--multipart-chunksize",
+                "5MiB",
+            ],
+        );
+        let mut upload_manager =
+            build_fake_s3_upload_manager(config, LISTED_SIZE as u64, None).await;
+
+        let error = upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(vec![0u8; MIB5]),
+            )
+            .await
+            .unwrap_err();
+        (error, fake_s3)
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_fails_when_part_is_truncated_by_shrunk_source() {
+        init_dummy_tracing_subscriber();
+
+        // Listed with 15 MiB, overwritten with 7 MiB: part 2 is truncated, part 3 is past the end.
+        let (error, fake_s3) =
+            multipart_upload_of_shrunk_source(MIB5 as u64 + 2 * 1024 * 1024).await;
+
+        assert_source_object_modified(&error);
+        assert!(!has_complete_multipart_upload(&fake_s3));
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_fails_when_part_range_is_past_end_of_shrunk_source() {
+        init_dummy_tracing_subscriber();
+
+        // Listed with 15 MiB, overwritten with 5 MiB: every later part is past the new end.
+        let (error, fake_s3) = multipart_upload_of_shrunk_source(MIB5 as u64).await;
+
+        assert_source_object_modified(&error);
+        assert!(!has_complete_multipart_upload(&fake_s3));
+        assert!(
+            fake_s3
+                .requests()
+                .iter()
+                .any(|request| request.method == "GET"),
+            "the part GetObject was not sent"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_chunksize_upload_fails_when_part_is_truncated_by_shrunk_source() {
+        init_dummy_tracing_subscriber();
+
+        const LISTED_SIZE: usize = 2 * MIB5;
+        const SOURCE_MULTIPART_E_TAG: &str = "\"0123456789abcdef0123456789abcdef-2\"";
+        let fake_s3 = FakeS3::start_with(|request| {
+            if request.method == "GET" {
+                return respond_to_ranged_get_object_of_shrunk_source(
+                    request,
+                    LISTED_SIZE as u64 - 1,
                     SOURCE_MULTIPART_E_TAG,
                 );
             }
