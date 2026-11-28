@@ -298,6 +298,17 @@ impl S3Storage {
         }
     }
 
+    // A listing request races the cancellation token. There is no operation or read timeout by
+    // default, so a stalled response would otherwise keep the pipeline waiting for the listing
+    // task after cancellation. None means that the pipeline was cancelled during the request.
+    async fn send_unless_cancelled<T>(&self, request: impl Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.cancellation_token.cancelled() => None,
+            result = request => Some(result),
+        }
+    }
+
     fn list_objects_with_parallel<'a>(
         &'a self,
         prefix: &'a str,
@@ -352,7 +363,21 @@ impl S3Storage {
                     break;
                 }
 
-                let list_objects_output = list_object_v2.send().await?;
+                // Cancel here, not only in the caller: with --delete, the deletion stage must
+                // never start from an incomplete source listing.
+                let Some(list_objects_result) =
+                    self.send_unless_cancelled(list_object_v2.send()).await
+                else {
+                    debug!("list_objects() canceled.");
+                    return Ok(());
+                };
+                let list_objects_output = match list_objects_result {
+                    Ok(output) => output,
+                    Err(e) => {
+                        self.cancellation_token.cancel();
+                        return Err(e.into());
+                    }
+                };
 
                 for object in list_objects_output.contents() {
                     let key_without_prefix = remove_s3_prefix(object.key().unwrap(), &self.prefix);
@@ -387,7 +412,11 @@ impl S3Storage {
                         .context("async_channel::Sender::send() failed.")
                     {
                         error!("Failed to send object: {}", e);
-                        return if !sender.is_closed() { Err(e) } else { Ok(()) };
+                        if sender.is_closed() {
+                            return Ok(());
+                        }
+                        self.cancellation_token.cancel();
+                        return Err(e);
                     }
                 }
 
@@ -545,10 +574,22 @@ impl StorageTrait for S3Storage {
                 break;
             }
 
-            let list_objects_output = list_object_v2
-                .send()
-                .await
-                .context("aws_sdk_s3::client::list_objects_v2() failed.")?;
+            // Cancel here, not only in the caller: with --delete, the deletion stage must
+            // never start from an incomplete source listing.
+            let Some(list_objects_result) = self.send_unless_cancelled(list_object_v2.send()).await
+            else {
+                debug!("list_objects() canceled.");
+                return Ok(());
+            };
+            let list_objects_output = match list_objects_result
+                .context("aws_sdk_s3::client::list_objects_v2() failed.")
+            {
+                Ok(output) => output,
+                Err(e) => {
+                    self.cancellation_token.cancel();
+                    return Err(e);
+                }
+            };
 
             for object in list_objects_output.contents() {
                 let key_without_prefix = remove_s3_prefix(object.key().unwrap(), &self.prefix);
@@ -579,7 +620,11 @@ impl StorageTrait for S3Storage {
                     .await
                     .context("async_channel::Sender::send() failed.")
                 {
-                    return if !sender.is_closed() { Err(e) } else { Ok(()) };
+                    if sender.is_closed() {
+                        return Ok(());
+                    }
+                    self.cancellation_token.cancel();
+                    return Err(e);
                 }
             }
 
@@ -624,10 +669,24 @@ impl StorageTrait for S3Storage {
                 break;
             }
 
-            let list_object_versions_output = list_object_versions
-                .send()
+            // Cancel here, not only in the caller: with --delete, the deletion stage must
+            // never start from an incomplete source listing.
+            let Some(list_object_versions_result) = self
+                .send_unless_cancelled(list_object_versions.send())
                 .await
-                .context("aws_sdk_s3::client::list_object_versions() failed.")?;
+            else {
+                debug!("list_object_versions() canceled.");
+                return Ok(());
+            };
+            let list_object_versions_output = match list_object_versions_result
+                .context("aws_sdk_s3::client::list_object_versions() failed.")
+            {
+                Ok(output) => output,
+                Err(e) => {
+                    self.cancellation_token.cancel();
+                    return Err(e);
+                }
+            };
 
             self.aggregate_delete_markers(
                 list_object_versions_output.delete_markers(),
@@ -635,12 +694,22 @@ impl StorageTrait for S3Storage {
             )
             .await;
 
-            self.aggregate_object_versions_and_send(
-                sender,
-                list_object_versions_output.versions(),
-                &mut s3sync_versioning_map,
-            )
-            .await?;
+            if let Err(e) = self
+                .aggregate_object_versions_and_send(
+                    sender,
+                    list_object_versions_output.versions(),
+                    &mut s3sync_versioning_map,
+                )
+                .await
+            {
+                // The receiver has closed (e.g. the pipeline is shutting down): not a listing
+                // failure, same as list_objects().
+                if sender.is_closed() {
+                    return Ok(());
+                }
+                self.cancellation_token.cancel();
+                return Err(e);
+            }
 
             if !list_object_versions_output.is_truncated().unwrap() {
                 break;
@@ -656,7 +725,13 @@ impl StorageTrait for S3Storage {
 
         // send remaining versioning objects
         for versioning_objects in s3sync_versioning_map.values_mut() {
-            Self::send_object_versions_with_sort(sender, versioning_objects).await?;
+            if let Err(e) = Self::send_object_versions_with_sort(sender, versioning_objects).await {
+                if sender.is_closed() {
+                    return Ok(());
+                }
+                self.cancellation_token.cancel();
+                return Err(e);
+            }
         }
 
         Ok(())
@@ -2202,6 +2277,209 @@ mod tests {
         .await;
 
         let _ = storage.get_local_path();
+    }
+
+    async fn create_source_storage_with_invalid_endpoint(
+        max_parallel_listings: &str,
+        cancellation_token: PipelineCancellationToken,
+    ) -> Storage {
+        create_source_storage_with_endpoint(
+            "https://invalid-s3-endpoint-url.6329313.local:65535",
+            max_parallel_listings,
+            cancellation_token,
+        )
+        .await
+    }
+
+    async fn create_source_storage_with_endpoint(
+        endpoint_url: &str,
+        max_parallel_listings: &str,
+        cancellation_token: PipelineCancellationToken,
+    ) -> Storage {
+        let args = vec![
+            "s3sync",
+            "--source-access-key",
+            "dummy_access_key",
+            "--source-secret-access-key",
+            "dummy_secret_access_key",
+            "--aws-max-attempts",
+            "1",
+            "--source-endpoint-url",
+            endpoint_url,
+            "--source-force-path-style",
+            "--force-retry-count",
+            "1",
+            "--force-retry-interval-milliseconds",
+            "1",
+            "--max-parallel-listings",
+            max_parallel_listings,
+            "s3://dummy-bucket",
+            "./test_data/",
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let (stats_sender, _) = async_channel::unbounded();
+
+        S3StorageFactory::create(
+            config.clone(),
+            config.source.clone(),
+            cancellation_token,
+            stats_sender,
+            config.source_client_config.clone(),
+            None,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn list_objects_error_cancels_pipeline() {
+        init_dummy_tracing_subscriber();
+
+        let cancellation_token = create_pipeline_cancellation_token();
+        let storage =
+            create_source_storage_with_invalid_endpoint("1", cancellation_token.clone()).await;
+        let (sender, _receiver) = async_channel::bounded::<S3syncObject>(1000);
+
+        assert!(
+            storage
+                .list_objects(&sender, 1000, false, true)
+                .await
+                .is_err()
+        );
+        assert!(cancellation_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn list_objects_with_parallel_error_cancels_pipeline() {
+        init_dummy_tracing_subscriber();
+
+        let cancellation_token = create_pipeline_cancellation_token();
+        let storage =
+            create_source_storage_with_invalid_endpoint("16", cancellation_token.clone()).await;
+        let (sender, _receiver) = async_channel::bounded::<S3syncObject>(1000);
+
+        assert!(
+            storage
+                .list_objects(&sender, 1000, false, true)
+                .await
+                .is_err()
+        );
+        assert!(cancellation_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn list_object_versions_error_cancels_pipeline() {
+        init_dummy_tracing_subscriber();
+
+        let cancellation_token = create_pipeline_cancellation_token();
+        let storage =
+            create_source_storage_with_invalid_endpoint("1", cancellation_token.clone()).await;
+        let (sender, _receiver) = async_channel::bounded::<S3syncObject>(1000);
+
+        assert!(
+            storage
+                .list_object_versions(&sender, 1000, false)
+                .await
+                .is_err()
+        );
+        assert!(cancellation_token.is_cancelled());
+    }
+
+    // Accepts connections and reads requests, but never responds.
+    async fn start_stalled_s3_endpoint() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buffer = [0u8; 4096];
+                    while matches!(stream.read(&mut buffer).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        endpoint_url
+    }
+
+    // The listing must stop waiting for an in-flight request when the pipeline is cancelled, so
+    // that a stalled response cannot keep the pipeline from finishing.
+    async fn assert_listing_returns_on_cancellation_during_request(
+        max_parallel_listings: &str,
+        versioning: bool,
+    ) {
+        init_dummy_tracing_subscriber();
+
+        let endpoint_url = start_stalled_s3_endpoint().await;
+        let cancellation_token = create_pipeline_cancellation_token();
+        let storage = create_source_storage_with_endpoint(
+            &endpoint_url,
+            max_parallel_listings,
+            cancellation_token.clone(),
+        )
+        .await;
+        let (sender, _receiver) = async_channel::bounded::<S3syncObject>(1000);
+
+        let listing = tokio::spawn(async move {
+            if versioning {
+                storage.list_object_versions(&sender, 1000, false).await
+            } else {
+                storage.list_objects(&sender, 1000, false, true).await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!listing.is_finished());
+
+        cancellation_token.cancel();
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), listing)
+            .await
+            .expect("the listing did not return after cancellation")
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn list_objects_returns_on_cancellation_during_request() {
+        assert_listing_returns_on_cancellation_during_request("1", false).await;
+    }
+
+    #[tokio::test]
+    async fn list_objects_with_parallel_returns_on_cancellation_during_request() {
+        assert_listing_returns_on_cancellation_during_request("16", false).await;
+    }
+
+    #[tokio::test]
+    async fn list_object_versions_returns_on_cancellation_during_request() {
+        assert_listing_returns_on_cancellation_during_request("1", true).await;
+    }
+
+    #[tokio::test]
+    async fn send_object_versions_with_sort_to_closed_receiver_is_not_an_error() {
+        init_dummy_tracing_subscriber();
+
+        // list_object_versions() must not cancel the pipeline when the receiver has closed.
+        let (sender, receiver) = async_channel::bounded::<S3syncObject>(1);
+        drop(receiver);
+        assert!(sender.is_closed());
+
+        let mut object_versions = ObjectVersions::new();
+        object_versions.push(S3syncObject::clone_versioning_object_with_key(
+            &ObjectVersion::builder()
+                .key("key")
+                .version_id("version")
+                .is_latest(true)
+                .size(1)
+                .last_modified(aws_sdk_s3::primitives::DateTime::from_secs(1))
+                .build(),
+            "key",
+        ));
+
+        S3Storage::send_object_versions_with_sort(&sender, &mut object_versions)
+            .await
+            .unwrap();
     }
 
     fn init_dummy_tracing_subscriber() {

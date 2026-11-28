@@ -54,6 +54,9 @@ pub struct Pipeline {
     errors: Arc<Mutex<VecDeque<Error>>>,
     ready: bool,
     sync_stats_report: Arc<Mutex<SyncStatsReport>>,
+    // Wrapper tasks of the pipeline stages. Each wrapper records its stage's error, so they
+    // must all have finished before has_error() can be trusted.
+    stage_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
 impl Pipeline {
@@ -99,6 +102,39 @@ impl Pipeline {
             errors: Arc::new(Mutex::new(VecDeque::<Error>::new())),
             ready: true,
             sync_stats_report: Arc::new(Mutex::new(SyncStatsReport::default())),
+            stage_tasks: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn spawn_stage_task<F>(&self, task: F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let join_handle = tokio::spawn(task);
+        self.stage_tasks.lock().unwrap().push(join_handle);
+    }
+
+    // A stage's wrapper task cancels the token and records the error only after the stage
+    // has dropped its sender, so the downstream stages (and the terminator) can finish
+    // before the error is recorded. Wait for every wrapper before reading has_error().
+    async fn wait_for_stage_tasks(&self) {
+        loop {
+            let join_handles = std::mem::take(&mut *self.stage_tasks.lock().unwrap());
+            if join_handles.is_empty() {
+                return;
+            }
+
+            for join_handle in join_handles {
+                if let Err(e) = join_handle.await {
+                    self.cancellation_token.cancel();
+                    log_error(
+                        self.has_error.clone(),
+                        self.errors.clone(),
+                        e.into(),
+                        "pipeline stage task failed.",
+                    );
+                }
+            }
         }
     }
 
@@ -269,6 +305,8 @@ impl Pipeline {
         ))
         .await
         .unwrap();
+
+        self.wait_for_stage_tasks().await;
     }
 
     async fn sync(&mut self) {
@@ -298,7 +336,15 @@ impl Pipeline {
             .unwrap();
         }
 
+        self.wait_for_stage_tasks().await;
+
         if self.has_error() {
+            return;
+        }
+
+        // Never start deletion after a cancellation (a failed stage or a user interruption):
+        // the source listing may be incomplete.
+        if self.cancellation_token.is_cancelled() {
             return;
         }
 
@@ -315,7 +361,7 @@ impl Pipeline {
         let cancellation_token = self.cancellation_token.clone();
         let max_keys = self.config.max_keys;
 
-        tokio::spawn(async move {
+        self.spawn_stage_task(async move {
             let join_result =
                 tokio::spawn(async move { object_lister.list_source(max_keys).await }).await;
             if join_result.is_err() || join_result.as_ref().unwrap().is_err() {
@@ -347,7 +393,7 @@ impl Pipeline {
         let cancellation_token = self.cancellation_token.clone();
         let max_keys = self.config.max_keys;
 
-        tokio::spawn(async move {
+        self.spawn_stage_task(async move {
             let join_result =
                 tokio::spawn(async move { object_lister.list_target(max_keys).await }).await;
             if join_result.is_err() || join_result.as_ref().unwrap().is_err() {
@@ -388,7 +434,7 @@ impl Pipeline {
         let error_list = self.errors.clone();
         let cancellation_token = self.cancellation_token.clone();
 
-        tokio::spawn(async move {
+        self.spawn_stage_task(async move {
             let join_result =
                 tokio::spawn(async move { key_aggregator.aggregate(&key_map.unwrap()).await })
                     .await;
@@ -508,7 +554,7 @@ impl Pipeline {
         let error_list = self.errors.clone();
         let cancellation_token = self.cancellation_token.clone();
 
-        tokio::spawn(async move {
+        self.spawn_stage_task(async move {
             let join_result = tokio::spawn(async move { filter.filter().await }).await;
 
             if join_result.is_err() || join_result.as_ref().unwrap().is_err() {
@@ -533,7 +579,7 @@ impl Pipeline {
 
         let mut user_defined_filter = UserDefinedFilter::new(stage);
 
-        tokio::spawn(async move {
+        self.spawn_stage_task(async move {
             let join_result = tokio::spawn(async move { user_defined_filter.filter().await }).await;
             if join_result.is_err() || join_result.as_ref().unwrap().is_err() {
                 cancellation_token.cancel();
@@ -576,7 +622,7 @@ impl Pipeline {
             let error_list = self.errors.clone();
             let cancellation_token = self.cancellation_token.clone();
 
-            tokio::spawn(async move {
+            self.spawn_stage_task(async move {
                 let join_result = tokio::spawn(async move { object_syncer.sync().await }).await;
                 if join_result.is_err() || join_result.as_ref().unwrap().is_err() {
                     cancellation_token.cancel();
@@ -606,7 +652,7 @@ impl Pipeline {
         let has_error = self.has_error.clone();
         let error_list = self.errors.clone();
         let cancellation_token = self.cancellation_token.clone();
-        tokio::spawn(async move {
+        self.spawn_stage_task(async move {
             let join_result = tokio::spawn(async move { packer.pack().await }).await;
             if join_result.is_err() || join_result.as_ref().unwrap().is_err() {
                 cancellation_token.cancel();
@@ -635,7 +681,7 @@ impl Pipeline {
         let has_error = self.has_error.clone();
         let error_list = self.errors.clone();
         let cancellation_token = self.cancellation_token.clone();
-        tokio::spawn(async move {
+        self.spawn_stage_task(async move {
             let join_result = tokio::spawn(async move { packer.pack().await }).await;
             if join_result.is_err() || join_result.as_ref().unwrap().is_err() {
                 cancellation_token.cancel();
@@ -671,6 +717,8 @@ impl Pipeline {
         self.terminate(self.delete_target_objects(self.list_diff()))
             .await
             .unwrap();
+
+        self.wait_for_stage_tasks().await;
     }
 
     fn list_diff(&self) -> Receiver<S3syncObject> {
@@ -682,7 +730,7 @@ impl Pipeline {
 
         let source_key_map = self.source_key_map.clone().unwrap();
         let target_key_map = self.target_key_map.clone().unwrap();
-        tokio::spawn(async move {
+        self.spawn_stage_task(async move {
             let join_result =
                 tokio::spawn(
                     async move { diff_lister.list(&source_key_map, &target_key_map).await },
@@ -729,7 +777,7 @@ impl Pipeline {
             let error_list = self.errors.clone();
             let cancellation_token = self.cancellation_token.clone();
 
-            tokio::spawn(async move {
+            self.spawn_stage_task(async move {
                 let join_result =
                     tokio::spawn(async move { object_deleter.delete_target().await }).await;
                 if join_result.is_err() || join_result.as_ref().unwrap().is_err() {
@@ -1107,6 +1155,84 @@ mod tests {
         pipeline.run().await;
 
         assert!(!pipeline.has_error());
+    }
+
+    #[tokio::test]
+    async fn wait_for_stage_tasks_waits_for_late_error_recording() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--allow-both-local-storage",
+            "./test_data/source/dir1/",
+            "./test_data/target/dir1/",
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let pipeline = Pipeline::new(config, create_pipeline_cancellation_token()).await;
+
+        // Simulates a stage wrapper that records its error only after its stage has finished.
+        let has_error = pipeline.has_error.clone();
+        let error_list = pipeline.errors.clone();
+        pipeline.spawn_stage_task(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            log_error(has_error, error_list, anyhow!("listing failed"), "test.");
+        });
+
+        assert!(!pipeline.has_error());
+        pipeline.wait_for_stage_tasks().await;
+        assert!(pipeline.has_error());
+        assert!(pipeline.stage_tasks.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn wait_for_stage_tasks_records_panicked_stage_task() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--allow-both-local-storage",
+            "./test_data/source/dir1/",
+            "./test_data/target/dir1/",
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let pipeline = Pipeline::new(config, create_pipeline_cancellation_token()).await;
+
+        pipeline.spawn_stage_task(async move {
+            panic!("stage wrapper panicked");
+        });
+
+        pipeline.wait_for_stage_tasks().await;
+        assert!(pipeline.has_error());
+        assert!(pipeline.cancellation_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn run_pipeline_with_delete_cancelled_does_not_delete() {
+        init_dummy_tracing_subscriber();
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let extra_file = target_dir.path().join("extra_data");
+        tokio::fs::File::create(&extra_file).await.unwrap();
+        let target = format!("{}/", target_dir.path().to_str().unwrap());
+
+        let args = vec![
+            "s3sync",
+            "--allow-both-local-storage",
+            "--delete",
+            "./test_data/source/dir2/",
+            target.as_str(),
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+
+        let cancellation_token = create_pipeline_cancellation_token();
+        let mut pipeline = Pipeline::new(config, cancellation_token.clone()).await;
+        cancellation_token.cancel();
+
+        pipeline.run().await;
+
+        // A cancelled pipeline (e.g. a failed source listing) must never reach the
+        // deletion stage, since the source key map may be incomplete.
+        assert!(extra_file.try_exists().unwrap());
     }
 
     #[tokio::test]
