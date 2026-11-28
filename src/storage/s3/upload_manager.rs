@@ -775,6 +775,13 @@ impl UploadManager {
         let shared_source_version_id = get_object_output_first_chunk
             .version_id()
             .map(|v| v.to_string());
+        // Parts 2..N are read only from the source object that the first chunk was read from.
+        // Otherwise, an object overwritten during the transfer would be spliced from two objects.
+        // A version ID alone does not pin it, because the "null" version of a versioning-suspended
+        // bucket is overwritten in place. So the ETag is required even with a version ID.
+        let shared_source_e_tag = get_object_output_first_chunk
+            .e_tag()
+            .map(|e_tag| e_tag.to_string());
         let shared_multipart_etags = Arc::new(Mutex::new(Vec::new()));
         let shared_upload_parts = Arc::new(Mutex::new(Vec::new()));
         let shared_total_upload_size = Arc::new(Mutex::new(Vec::new()));
@@ -807,6 +814,7 @@ impl UploadManager {
             };
             let copy_source_if_match = self.copy_source_if_match.clone();
             let source_version_id = shared_source_version_id.clone();
+            let source_e_tag = shared_source_e_tag.clone();
             let source_sse_c = self.config.source_sse_c.clone();
             let source_sse_c_key = self.config.source_sse_c_key.clone();
             let source_sse_c_key_string = self.config.source_sse_c_key.clone().key.clone();
@@ -894,6 +902,7 @@ impl UploadManager {
                                 source_sse_c.clone(),
                                 source_sse_c_key,
                                 source_sse_c_key_md5.clone(),
+                                source_e_tag,
                             )
                             .await
                             .context("source.get_object() failed.")?;
@@ -1269,6 +1278,13 @@ impl UploadManager {
         let shared_source_version_id = get_object_output_first_chunk
             .version_id()
             .map(|v| v.to_string());
+        // Parts 2..N are read only from the source object that the first chunk was read from.
+        // Otherwise, an object overwritten during the transfer would be spliced from two objects.
+        // A version ID alone does not pin it, because the "null" version of a versioning-suspended
+        // bucket is overwritten in place. So the ETag is required even with a version ID.
+        let shared_source_e_tag = get_object_output_first_chunk
+            .e_tag()
+            .map(|e_tag| e_tag.to_string());
         let shared_multipart_etags = Arc::new(Mutex::new(Vec::new()));
         let shared_upload_parts = Arc::new(Mutex::new(Vec::new()));
         let shared_total_upload_size = Arc::new(Mutex::new(Vec::new()));
@@ -1302,6 +1318,7 @@ impl UploadManager {
             };
             let copy_source_if_match = self.copy_source_if_match.clone();
             let source_version_id = shared_source_version_id.clone();
+            let source_e_tag = shared_source_e_tag.clone();
             let source_sse_c = self.config.source_sse_c.clone();
             let source_sse_c_key = self.config.source_sse_c_key.clone();
             let source_sse_c_key_string = self.config.source_sse_c_key.clone().key.clone();
@@ -1391,6 +1408,7 @@ impl UploadManager {
                                 source_sse_c.clone(),
                                 source_sse_c_key.clone(),
                                 source_sse_c_key_md5.clone(),
+                                source_e_tag,
                             )
                             .await
                             .context("source.get_object() failed.")?;
@@ -3246,6 +3264,14 @@ mod tests {
         build_fake_s3_config(fake_s3, &args)
     }
 
+    fn assert_force_retryable(error: &anyhow::Error) {
+        assert_eq!(
+            error.downcast_ref::<S3syncError>(),
+            Some(&S3syncError::DownloadForceRetryableError),
+            "{error:?}"
+        );
+    }
+
     fn assert_source_object_modified(error: &anyhow::Error) {
         assert_eq!(
             error.downcast_ref::<S3syncError>(),
@@ -3507,6 +3533,144 @@ mod tests {
             .unwrap_err();
 
         assert_source_object_modified(&error);
+        assert!(!has_complete_multipart_upload(&fake_s3));
+    }
+
+    fn source_get_object_requests(fake_s3: &FakeS3) -> Vec<RecordedRequest> {
+        fake_s3
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "GET")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_pins_part_reads_to_first_chunk_e_tag() {
+        init_dummy_tracing_subscriber();
+
+        const SOURCE_SIZE: usize = 3 * MIB5;
+        let fake_s3 = FakeS3::start_with(|request| {
+            if request.method == "GET" {
+                return respond_to_ranged_get_object(
+                    request,
+                    SOURCE_SIZE as u64,
+                    FAKE_S3_SOURCE_E_TAG,
+                );
+            }
+            respond_to_upload(request)
+        })
+        .await;
+        let config = build_fake_s3_source_and_target_config(
+            &fake_s3,
+            &[
+                "--multipart-threshold",
+                "5MiB",
+                "--multipart-chunksize",
+                "5MiB",
+            ],
+        );
+        let mut upload_manager =
+            build_fake_s3_upload_manager(config, SOURCE_SIZE as u64, None).await;
+
+        let _ = upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(vec![0u8; MIB5]),
+            )
+            .await;
+
+        // Parts 2 and 3 are read from the source object of the first chunk only.
+        let get_requests = source_get_object_requests(&fake_s3);
+        assert_eq!(get_requests.len(), 2);
+        for request in get_requests {
+            assert_eq!(request.header("if-match"), Some(FAKE_S3_SOURCE_E_TAG));
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_chunksize_upload_pins_part_reads_to_first_chunk_e_tag() {
+        init_dummy_tracing_subscriber();
+
+        const SOURCE_SIZE: usize = 2 * MIB5;
+        const SOURCE_MULTIPART_E_TAG: &str = "\"0123456789abcdef0123456789abcdef-2\"";
+        let fake_s3 = FakeS3::start_with(|request| {
+            if request.method == "GET" {
+                return respond_to_ranged_get_object(
+                    request,
+                    SOURCE_SIZE as u64,
+                    SOURCE_MULTIPART_E_TAG,
+                );
+            }
+            respond_to_upload(request)
+        })
+        .await;
+        let config = build_fake_s3_source_and_target_config(&fake_s3, &["--auto-chunksize"]);
+        let object_parts = vec![
+            ObjectPart::builder().size(MIB5 as i64).build(),
+            ObjectPart::builder().size(MIB5 as i64).build(),
+        ];
+        let mut upload_manager = build_fake_s3_upload_manager_with_object_parts(
+            config,
+            SOURCE_SIZE as u64,
+            None,
+            Some(object_parts),
+        )
+        .await;
+
+        let mut first_chunk = build_source_get_object_output(vec![0u8; MIB5]);
+        first_chunk.e_tag = Some(SOURCE_MULTIPART_E_TAG.to_string());
+        let _ = upload_manager
+            .upload("target-bucket", "target-key", first_chunk)
+            .await;
+
+        let get_requests = source_get_object_requests(&fake_s3);
+        assert_eq!(get_requests.len(), 1);
+        assert_eq!(
+            get_requests[0].header("if-match"),
+            Some(SOURCE_MULTIPART_E_TAG)
+        );
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_part_precondition_failed_is_force_retryable() {
+        init_dummy_tracing_subscriber();
+
+        const SOURCE_SIZE: usize = 2 * MIB5;
+        let fake_s3 = FakeS3::start_with(|request| {
+            if request.method == "GET" {
+                // The source object has been overwritten after the first chunk was read.
+                return FakeResponse::xml(
+                    412,
+                    "<Error><Code>PreconditionFailed</Code>\
+                     <Message>At least one of the pre-conditions you specified did not hold</Message></Error>",
+                );
+            }
+            respond_to_upload(request)
+        })
+        .await;
+        let config = build_fake_s3_source_and_target_config(
+            &fake_s3,
+            &[
+                "--multipart-threshold",
+                "5MiB",
+                "--multipart-chunksize",
+                "5MiB",
+            ],
+        );
+        let mut upload_manager =
+            build_fake_s3_upload_manager(config, SOURCE_SIZE as u64, None).await;
+
+        let error = upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(vec![0u8; MIB5]),
+            )
+            .await
+            .unwrap_err();
+
+        assert_force_retryable(&error);
         assert!(!has_complete_multipart_upload(&fake_s3));
     }
 

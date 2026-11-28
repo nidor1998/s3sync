@@ -787,6 +787,8 @@ impl LocalStorage {
             let cloned_source = dyn_clone::clone_box(&*(source));
             let source_key = key.to_string();
             let source_version_id = source_version_id.clone();
+            // Parts 2..N are read only from the source object that the first chunk was read from.
+            let source_e_tag = source_e_tag.clone();
             let source_sse_c = self.config.source_sse_c.clone();
             let source_sse_c_key = self.config.source_sse_c_key.clone();
             let source_sse_c_key_md5 = self.config.source_sse_c_key_md5.clone();
@@ -847,6 +849,7 @@ impl LocalStorage {
                             source_sse_c,
                             source_sse_c_key,
                             source_sse_c_key_md5,
+                            source_e_tag,
                         )
                         .await
                         .context("get_object() failed.")?;
@@ -1480,6 +1483,7 @@ impl StorageTrait for LocalStorage {
         _sse_c: Option<String>,
         _sse_c_key: SseCustomerKey,
         _sse_c_key_md5: Option<String>,
+        _if_match: Option<String>,
     ) -> Result<GetObjectOutput> {
         let mut path = self.path.clone();
         path.push(key);
@@ -2794,6 +2798,7 @@ mod tests {
                 None,
                 SseCustomerKey { key: None },
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2852,6 +2857,7 @@ mod tests {
                     None,
                     SseCustomerKey { key: None },
                     None,
+                    None,
                 )
                 .await
                 .unwrap_err();
@@ -2871,6 +2877,7 @@ mod tests {
                 Some("bytes=0-9".to_string()),
                 None,
                 SseCustomerKey { key: None },
+                None,
                 None,
             )
             .await
@@ -2916,6 +2923,7 @@ mod tests {
                 None,
                 SseCustomerKey { key: None },
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2951,6 +2959,7 @@ mod tests {
                 None,
                 SseCustomerKey { key: None },
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -2985,6 +2994,7 @@ mod tests {
                 None,
                 SseCustomerKey { key: None },
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -3018,6 +3028,7 @@ mod tests {
                 Some("bytes=0-5".to_string()),
                 None,
                 SseCustomerKey { key: None },
+                None,
                 None,
             )
             .await
@@ -3089,6 +3100,7 @@ mod tests {
                 None,
                 SseCustomerKey { key: None },
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -3112,6 +3124,7 @@ mod tests {
                 Some("bytes=1-4".to_string()),
                 None,
                 SseCustomerKey { key: None },
+                None,
                 None,
             )
             .await
@@ -3170,6 +3183,7 @@ mod tests {
                 None,
                 SseCustomerKey { key: None },
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -3193,6 +3207,7 @@ mod tests {
                 Some("bytes=1-4".to_string()),
                 None,
                 SseCustomerKey { key: None },
+                None,
                 None,
             )
             .await
@@ -3251,6 +3266,7 @@ mod tests {
                 None,
                 SseCustomerKey { key: None },
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -3274,6 +3290,7 @@ mod tests {
                 Some("bytes=1-4".to_string()),
                 None,
                 SseCustomerKey { key: None },
+                None,
                 None,
             )
             .await
@@ -3346,6 +3363,7 @@ mod tests {
                     Some("bytes=0-4".to_string()),
                     None,
                     SseCustomerKey { key: None },
+                    None,
                     None,
                 )
                 .await
@@ -3443,6 +3461,7 @@ mod tests {
                 None,
                 SseCustomerKey { key: None },
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -3461,6 +3480,7 @@ mod tests {
                 Some("bytes=1-4".to_string()),
                 None,
                 SseCustomerKey { key: None },
+                None,
                 None,
             )
             .await
@@ -3514,6 +3534,7 @@ mod tests {
                 None,
                 SseCustomerKey { key: None },
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -3532,6 +3553,7 @@ mod tests {
                 Some("bytes=1-4".to_string()),
                 None,
                 SseCustomerKey { key: None },
+                None,
                 None,
             )
             .await
@@ -3757,6 +3779,7 @@ mod tests {
                 None,
                 None,
                 SseCustomerKey { key: None },
+                None,
                 None,
             )
             .await
@@ -5548,6 +5571,109 @@ mod tests {
 
         let target_data = std::fs::read(target_dir.path().join("large.dat")).unwrap();
         assert_eq!(target_data, source_data);
+    }
+
+    #[tokio::test]
+    async fn put_object_multipart_pins_part_reads_to_first_chunk_e_tag() {
+        use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
+
+        init_dummy_tracing_subscriber();
+
+        const CHUNK_SIZE: usize = 5 * 1024 * 1024;
+        const SOURCE_SIZE: usize = 3 * CHUNK_SIZE;
+        const SOURCE_E_TAG: &str = "\"0123456789abcdef0123456789abcdef-3\"";
+
+        let fake_s3 = FakeS3::start_with(|request| {
+            let (start, end) =
+                storage::parse_range_header_string(request.header("range").unwrap()).unwrap();
+            FakeResponse {
+                status: 206,
+                headers: vec![
+                    (
+                        "Content-Range".to_string(),
+                        format!("bytes {start}-{end}/{SOURCE_SIZE}"),
+                    ),
+                    ("ETag".to_string(), SOURCE_E_TAG.to_string()),
+                ],
+                body: vec![b'a'; (end - start + 1) as usize],
+            }
+        })
+        .await;
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_path = format!("{}/", target_dir.path().to_str().unwrap());
+        let args = vec![
+            "s3sync",
+            "--source-access-key",
+            "source_access_key",
+            "--source-secret-access-key",
+            "source_secret_access_key",
+            "--source-region",
+            "us-east-1",
+            "--source-endpoint-url",
+            fake_s3.endpoint_url.as_str(),
+            "--source-force-path-style",
+            "--aws-max-attempts",
+            "1",
+            "--multipart-threshold",
+            "5MiB",
+            "--multipart-chunksize",
+            "5MiB",
+            "s3://source-bucket",
+            target_path.as_str(),
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+
+        let storage = create_boxed_storage(
+            &config,
+            config.target.clone(),
+            create_pipeline_cancellation_token(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        let (stats_sender, _) = async_channel::unbounded();
+        let source_storage = crate::storage::s3::S3StorageFactory::create(
+            config.clone(),
+            config.source.clone(),
+            create_pipeline_cancellation_token(),
+            stats_sender,
+            config.source_client_config.clone(),
+            None,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+
+        let _ = storage
+            .put_object(
+                "large.dat",
+                source_storage,
+                SOURCE_SIZE as u64,
+                None,
+                GetObjectOutputBuilder::default()
+                    .e_tag(SOURCE_E_TAG)
+                    .last_modified(DateTime::from_secs(1))
+                    .content_length(CHUNK_SIZE as i64)
+                    .set_content_range(Some(format!("bytes 0-{}/{}", CHUNK_SIZE - 1, SOURCE_SIZE)))
+                    .body(ByteStream::from(vec![b'a'; CHUNK_SIZE]))
+                    .build(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await;
+
+        // Parts 2 and 3 are read from the source object of the first chunk only.
+        let requests = fake_s3.requests();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert_eq!(request.method, "GET");
+            assert_eq!(request.header("if-match"), Some(SOURCE_E_TAG));
+        }
     }
 
     #[tokio::test]

@@ -1451,6 +1451,7 @@ impl ObjectSyncer {
                 sse_c,
                 sse_c_key,
                 sse_c_key_md5,
+                None,
             )
             .await
             .context("pipeline::syncer::get_object() failed.")
