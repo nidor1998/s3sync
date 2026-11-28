@@ -2307,6 +2307,8 @@ mod tests {
             "--source-endpoint-url",
             endpoint_url,
             "--source-force-path-style",
+            "--source-region",
+            "us-east-1",
             "--force-retry-count",
             "1",
             "--force-retry-interval-milliseconds",
