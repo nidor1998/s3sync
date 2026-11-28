@@ -192,7 +192,27 @@ impl ETagDiffDetector {
 
         if source_e_tag == target_e_tag {
             if source_object.size() != head_target_object_output.content_length().unwrap() {
-                panic!("ETags are same but sizes are different.");
+                // Different sizes always mean different content, even if the ETags match.
+                warn!(
+                    name = FILTER_NAME,
+                    source_e_tag = source_e_tag,
+                    target_e_tag = target_e_tag,
+                    source_last_modified = source_last_modified,
+                    target_last_modified = target_last_modified,
+                    source_size = source_object.size(),
+                    target_size = head_target_object_output.content_length().unwrap(),
+                    key = key,
+                    "ETags are same but sizes are different."
+                );
+
+                self.target
+                    .send_stats(SyncWarning {
+                        key: key.to_string(),
+                    })
+                    .await;
+                self.target.set_warning();
+
+                return Ok(true);
             }
 
             debug!(
@@ -561,7 +581,27 @@ impl ETagDiffDetector {
             if head_source_object_output.content_length().unwrap()
                 != head_target_object_output.content_length().unwrap()
             {
-                panic!("ETags are same but sizes are different.");
+                // Different sizes always mean different content, even if the ETags match.
+                warn!(
+                    name = FILTER_NAME,
+                    source_e_tag = source_e_tag,
+                    target_e_tag = target_e_tag,
+                    source_last_modified = source_last_modified,
+                    target_last_modified = target_last_modified,
+                    source_size = head_source_object_output.content_length().unwrap(),
+                    target_size = head_target_object_output.content_length().unwrap(),
+                    key = key,
+                    "ETags are same but sizes are different."
+                );
+
+                self.target
+                    .send_stats(SyncWarning {
+                        key: key.to_string(),
+                    })
+                    .await;
+                self.target.set_warning();
+
+                return Ok(true);
             }
 
             debug!(
@@ -738,7 +778,27 @@ impl ETagDiffDetector {
 
         if source_e_tag == target_e_tag {
             if source_object.size() != head_target_object_output.content_length().unwrap() {
-                panic!("ETags are same but sizes are different.");
+                // Different sizes always mean different content, even if the ETags match.
+                warn!(
+                    name = FILTER_NAME,
+                    source_e_tag = source_e_tag,
+                    target_e_tag = target_e_tag,
+                    source_last_modified = source_last_modified,
+                    target_last_modified = target_last_modified,
+                    source_size = source_object.size(),
+                    target_size = head_target_object_output.content_length().unwrap(),
+                    key = key,
+                    "ETags are same but sizes are different."
+                );
+
+                self.target
+                    .send_stats(SyncWarning {
+                        key: key.to_string(),
+                    })
+                    .await;
+                self.target.set_warning();
+
+                return Ok(true);
             }
 
             debug!(
@@ -935,7 +995,7 @@ mod tests {
     use aws_sdk_s3::primitives::DateTime;
     use aws_sdk_s3::types::Object;
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tracing_subscriber::EnvFilter;
 
     use super::*;
@@ -994,8 +1054,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic]
-    async fn check_both_s3_e_tags_same_but_size_different() {
+    async fn check_both_s3_e_tags_same_but_size_different_is_different() {
         init_dummy_tracing_subscriber();
 
         let args = vec![
@@ -1003,25 +1062,7 @@ mod tests {
             "s3://dummy-source-bucket/dir1/",
             "s3://dummy-target-bucket/dir1/",
         ];
-        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
-        let cancellation_token = create_pipeline_cancellation_token();
-        let (stats_sender, _) = async_channel::unbounded();
-
-        let StoragePair { target, source } = create_storage_pair(
-            config.clone(),
-            cancellation_token.clone(),
-            stats_sender,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await;
-
-        let diff_detector = ETagDiffDetector::boxed_new(
-            config.clone(),
-            dyn_clone::clone_box(&*(source)),
-            dyn_clone::clone_box(&*(target)),
-            Arc::new(Mutex::new(SyncStatsReport::default())),
-            create_pipeline_cancellation_token(),
-        );
+        let (diff_detector, has_warning, stats_receiver) = create_diff_detector(args).await;
 
         let head_object_output = head_object::builders::HeadObjectOutputBuilder::default()
             .set_content_length(Some(6))
@@ -1036,12 +1077,15 @@ mod tests {
                 .e_tag("e_tag")
                 .build(),
         );
+        // Different sizes always mean different content, even if the ETags match.
         assert!(
-            !diff_detector
-                .is_different(&source_object, &head_object_output,)
+            diff_detector
+                .is_different(&source_object, &head_object_output)
                 .await
                 .unwrap()
         );
+        assert!(has_warning.load(Ordering::SeqCst));
+        assert!(has_sync_warning(&stats_receiver));
     }
 
     #[tokio::test]
@@ -1146,8 +1190,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic]
-    async fn check_target_s3_e_tags_same_different_size() {
+    async fn check_target_s3_e_tags_same_different_size_is_different() {
         init_dummy_tracing_subscriber();
 
         let args = vec![
@@ -1155,25 +1198,7 @@ mod tests {
             "./test_data/source/dir1/",
             "s3://dummy-target-bucket/dir1/",
         ];
-        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
-        let cancellation_token = create_pipeline_cancellation_token();
-        let (stats_sender, _) = async_channel::unbounded();
-
-        let StoragePair { target, source } = create_storage_pair(
-            config.clone(),
-            cancellation_token.clone(),
-            stats_sender,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await;
-
-        let diff_detector = ETagDiffDetector::boxed_new(
-            config.clone(),
-            dyn_clone::clone_box(&*(source)),
-            dyn_clone::clone_box(&*(target)),
-            Arc::new(Mutex::new(SyncStatsReport::default())),
-            create_pipeline_cancellation_token(),
-        );
+        let (diff_detector, has_warning, stats_receiver) = create_diff_detector(args).await;
 
         let head_object_output = head_object::builders::HeadObjectOutputBuilder::default()
             .set_content_length(Some(5))
@@ -1188,12 +1213,15 @@ mod tests {
                 .e_tag("e_tag")
                 .build(),
         );
+        // Different sizes always mean different content, even if the ETags match.
         assert!(
-            !diff_detector
-                .is_different(&source_object, &head_object_output,)
+            diff_detector
+                .is_different(&source_object, &head_object_output)
                 .await
                 .unwrap()
         );
+        assert!(has_warning.load(Ordering::SeqCst));
+        assert!(has_sync_warning(&stats_receiver));
     }
 
     #[tokio::test]
@@ -1298,8 +1326,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[should_panic]
-    async fn check_source_s3_e_tags_same_different_size() {
+    async fn check_source_s3_e_tags_same_different_size_is_different() {
         init_dummy_tracing_subscriber();
 
         let args = vec![
@@ -1308,25 +1335,7 @@ mod tests {
             "s3://dummy-source-bucket/dir1/",
             "./test_data/target/dir1/",
         ];
-        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
-        let cancellation_token = create_pipeline_cancellation_token();
-        let (stats_sender, _) = async_channel::unbounded();
-
-        let StoragePair { target, source } = create_storage_pair(
-            config.clone(),
-            cancellation_token.clone(),
-            stats_sender,
-            Arc::new(AtomicBool::new(false)),
-        )
-        .await;
-
-        let diff_detector = ETagDiffDetector::boxed_new(
-            config.clone(),
-            dyn_clone::clone_box(&*(source)),
-            dyn_clone::clone_box(&*(target)),
-            Arc::new(Mutex::new(SyncStatsReport::default())),
-            create_pipeline_cancellation_token(),
-        );
+        let (diff_detector, has_warning, stats_receiver) = create_diff_detector(args).await;
 
         let head_object_output = head_object::builders::HeadObjectOutputBuilder::default()
             .set_content_length(Some(5))
@@ -1341,12 +1350,15 @@ mod tests {
                 .e_tag(TEST_OBJECT_ETAG)
                 .build(),
         );
+        // Different sizes always mean different content, even if the ETags match.
         assert!(
-            !diff_detector
-                .is_different(&source_object, &head_object_output,)
+            diff_detector
+                .is_different(&source_object, &head_object_output)
                 .await
                 .unwrap()
         );
+        assert!(has_warning.load(Ordering::SeqCst));
+        assert!(has_sync_warning(&stats_receiver));
     }
 
     #[tokio::test]
