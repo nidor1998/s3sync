@@ -1223,12 +1223,16 @@ impl LocalStorage {
                     None
                 };
 
-                let object = S3syncObject::NotVersioning(build_object_from_dir_entry(
+                let Some(object) = build_object_from_dir_entry(
                     entry.as_ref().unwrap(),
                     &path,
                     e_tag,
                     self.config.additional_checksum_algorithm.clone(),
-                ));
+                )?
+                else {
+                    continue;
+                };
+                let object = S3syncObject::NotVersioning(object);
 
                 // This is special for test emulation.
                 #[allow(clippy::collapsible_if)]
@@ -1478,12 +1482,16 @@ impl StorageTrait for LocalStorage {
                 None
             };
 
-            let object = S3syncObject::NotVersioning(build_object_from_dir_entry(
+            let Some(object) = build_object_from_dir_entry(
                 entry.as_ref().unwrap(),
                 &path,
                 e_tag,
                 self.config.additional_checksum_algorithm.clone(),
-            ));
+            )?
+            else {
+                continue;
+            };
+            let object = S3syncObject::NotVersioning(object);
 
             // This is special for test emulation.
             #[allow(clippy::collapsible_if)]
@@ -2076,23 +2084,44 @@ fn remove_local_path_prefix(path: &str, prefix: &str) -> String {
     without_prefix_path
 }
 
+/// Builds the object for a listed file. Returns `None` if the file has been removed after it was
+/// listed, which is not a listing failure.
 fn build_object_from_dir_entry(
     entry: &DirEntry,
     key: &str,
     e_tag: Option<String>,
     checksum_algorithm: Option<ChecksumAlgorithm>,
-) -> Object {
-    Object::builder()
-        .set_key(Some(key.to_string()))
-        .set_size(Some(
-            i64::try_from(entry.metadata().unwrap().len()).unwrap(),
-        ))
-        .set_last_modified(Some(DateTime::from(
-            entry.metadata().unwrap().modified().unwrap(),
-        )))
-        .set_e_tag(e_tag)
-        .set_checksum_algorithm(checksum_algorithm.map(|algorithm| vec![algorithm]))
-        .build()
+) -> Result<Option<Object>> {
+    let metadata_result = entry
+        .metadata()
+        .map_err(io::Error::from)
+        .and_then(|metadata| Ok((metadata.len(), metadata.modified()?)));
+    let (size, modified) = match metadata_result {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            debug!(
+                path = entry.path().to_string_lossy().as_ref(),
+                "skip vanished file."
+            );
+            return Ok(None);
+        }
+        Err(e) => {
+            return Err(anyhow!(e).context(format!(
+                "failed to get metadata of a local file: {}",
+                entry.path().to_string_lossy()
+            )));
+        }
+    };
+
+    Ok(Some(
+        Object::builder()
+            .set_key(Some(key.to_string()))
+            .set_size(Some(i64::try_from(size)?))
+            .set_last_modified(Some(DateTime::from(modified)))
+            .set_e_tag(e_tag)
+            .set_checksum_algorithm(checksum_algorithm.map(|algorithm| vec![algorithm]))
+            .build(),
+    ))
 }
 
 fn build_not_found_response() -> (HeadObjectError, Response<SdkBody>) {
@@ -2200,12 +2229,38 @@ mod tests {
 
         let mut entry_iter = WalkDir::new("./test_data/5byte.dat").into_iter();
         let entry = entry_iter.next().unwrap().unwrap();
-        let object = build_object_from_dir_entry(&entry, "test_data/5byte.dat", None, None);
+        let object = build_object_from_dir_entry(&entry, "test_data/5byte.dat", None, None)
+            .unwrap()
+            .unwrap();
 
         assert_eq!(object.key().unwrap(), "test_data/5byte.dat");
         assert_eq!(object.size().unwrap(), TEST_DATA_SIZE as i64);
         assert!(object.last_modified().is_some());
         assert!(object.checksum_algorithm().is_empty());
+    }
+
+    // On Windows, walkdir caches the metadata read while listing, so a vanished file is not
+    // noticed here.
+    #[test]
+    #[cfg(target_family = "unix")]
+    fn build_object_from_dir_entry_vanished_file() {
+        init_dummy_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("file.dat");
+        std::fs::write(&file_path, b"data").unwrap();
+
+        let entry = WalkDir::new(&file_path)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+
+        // The file is removed after it was listed.
+        std::fs::remove_file(&file_path).unwrap();
+
+        let object = build_object_from_dir_entry(&entry, "file.dat", None, None);
+        assert!(object.unwrap().is_none());
     }
 
     #[test]
@@ -2219,7 +2274,9 @@ mod tests {
             "test_data/5byte.dat",
             None,
             Some(ChecksumAlgorithm::Sha256),
-        );
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(object.key().unwrap(), "test_data/5byte.dat");
         assert_eq!(object.size().unwrap(), TEST_DATA_SIZE as i64);
         assert!(object.last_modified().is_some());
