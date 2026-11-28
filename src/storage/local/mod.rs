@@ -2421,13 +2421,11 @@ mod tests {
 
     #[tokio::test]
     #[cfg(target_family = "unix")]
-    async fn list_storage_special_files_warn_as_error() {
+    async fn list_storage_socket_is_skipped_with_warn_as_error() {
         init_dummy_tracing_subscriber();
 
-        // A Unix domain socket can never be opened with open(2) (ENXIO on Linux,
-        // EOPNOTSUPP on macOS), even as root, so the listing deterministically
-        // hits an access error. Listing /dev/fd instead depends on which file
-        // descriptors happen to be open in the test process and is flaky.
+        // A Unix domain socket is not a regular file. It is skipped by its file type without
+        // being opened, so even with warn-as-error the listing succeeds without a warning.
         let temp_dir = tempfile::tempdir().unwrap();
         let _listener =
             std::os::unix::net::UnixListener::bind(temp_dir.path().join("special.sock")).unwrap();
@@ -2444,6 +2442,7 @@ mod tests {
         ];
         let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
         let (stats_sender, _) = async_channel::unbounded();
+        let has_warning = Arc::new(AtomicBool::new(false));
 
         let storage = LocalStorageFactory::create(
             config.clone(),
@@ -2454,18 +2453,20 @@ mod tests {
             None,
             None,
             None,
-            Arc::new(AtomicBool::new(false)),
+            has_warning.clone(),
             None,
         )
         .await;
 
-        let (sender, _) = async_channel::bounded::<S3syncObject>(1000);
+        let (sender, receiver) = async_channel::bounded::<S3syncObject>(1000);
         assert!(
             storage
                 .list_objects(&sender, 1000, true, false)
                 .await
-                .is_err()
+                .is_ok()
         );
+        assert_eq!(receiver.len(), 0);
+        assert!(!has_warning.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
@@ -5839,6 +5840,231 @@ mod tests {
             .await
             .unwrap();
 
+        assert!(has_warning.load(Ordering::SeqCst));
+    }
+
+    #[cfg(target_family = "unix")]
+    const FIFO_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    #[cfg(target_family = "unix")]
+    fn make_fifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+    }
+
+    // If a FIFO was opened for reading, the open blocks until a writer appears. Open it for
+    // writing from a detached thread so that a blocked reader (and the runtime shutdown that
+    // waits for it) is released and the test fails instead of hanging.
+    #[cfg(target_family = "unix")]
+    fn release_fifo_readers(path: &Path) {
+        let path = path.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = std::fs::OpenOptions::new().write(true).open(path);
+        });
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn check_dir_entry_skips_fifo_without_blocking() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let fifo_path = temp_dir.path().join("pipe");
+        make_fifo(&fifo_path);
+
+        let entry = WalkDir::new(&fifo_path)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+        let config = build_parallel_listing_test_config(&target_path, "1");
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let storage = build_local_storage_struct(
+            &config,
+            create_pipeline_cancellation_token(),
+            has_warning.clone(),
+        );
+
+        let result =
+            tokio::time::timeout(FIFO_TEST_TIMEOUT, storage.check_dir_entry(&entry, true)).await;
+        if result.is_err() {
+            release_fifo_readers(&fifo_path);
+        }
+
+        assert!(result.is_ok(), "check_dir_entry() blocked on a FIFO");
+        assert!(!result.unwrap().unwrap());
+        assert!(!has_warning.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn check_dir_entry_skips_symlink_to_fifo_without_blocking() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let fifo_path = temp_dir.path().join("pipe");
+        make_fifo(&fifo_path);
+        let link_path = temp_dir.path().join("link_to_pipe");
+        std::os::unix::fs::symlink(&fifo_path, &link_path).unwrap();
+
+        let entry = WalkDir::new(&link_path)
+            .follow_links(true)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+        let config = build_parallel_listing_test_config(&target_path, "1");
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let storage = build_local_storage_struct(
+            &config,
+            create_pipeline_cancellation_token(),
+            has_warning.clone(),
+        );
+
+        let result =
+            tokio::time::timeout(FIFO_TEST_TIMEOUT, storage.check_dir_entry(&entry, true)).await;
+        if result.is_err() {
+            release_fifo_readers(&fifo_path);
+        }
+
+        assert!(result.is_ok(), "check_dir_entry() blocked on a FIFO");
+        assert!(!result.unwrap().unwrap());
+        assert!(!has_warning.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn list_storage_skips_fifo_without_blocking() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(temp_dir.path().join("a.dat"), b"data").unwrap();
+        let fifo_path = temp_dir.path().join("pipe");
+        make_fifo(&fifo_path);
+        let sub_dir = temp_dir.path().join("sub");
+        std::fs::create_dir(&sub_dir).unwrap();
+        std::fs::write(sub_dir.join("b.dat"), b"data").unwrap();
+        let sub_fifo_path = sub_dir.join("pipe");
+        make_fifo(&sub_fifo_path);
+
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+        for max_parallel_listings in ["1", "16"] {
+            let config = build_parallel_listing_test_config(&target_path, max_parallel_listings);
+            let has_warning = Arc::new(AtomicBool::new(false));
+            let storage = build_local_storage_struct(
+                &config,
+                create_pipeline_cancellation_token(),
+                has_warning.clone(),
+            );
+
+            let (sender, receiver) = async_channel::bounded::<S3syncObject>(1000);
+            let result = tokio::time::timeout(
+                FIFO_TEST_TIMEOUT,
+                storage.list_objects(&sender, 1000, true, true),
+            )
+            .await;
+            if result.is_err() {
+                release_fifo_readers(&fifo_path);
+                release_fifo_readers(&sub_fifo_path);
+            }
+
+            assert!(result.is_ok(), "list_objects() blocked on a FIFO");
+            assert!(result.unwrap().is_ok());
+            assert_eq!(receiver.len(), 2);
+            assert!(!has_warning.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn head_object_fifo_does_not_block() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let fifo_path = temp_dir.path().join("pipe");
+        make_fifo(&fifo_path);
+
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+        let config = build_parallel_listing_test_config(&target_path, "1");
+        let storage = build_local_storage_struct(
+            &config,
+            create_pipeline_cancellation_token(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let result = tokio::time::timeout(
+            FIFO_TEST_TIMEOUT,
+            storage.head_object(
+                "pipe",
+                None,
+                None,
+                None,
+                None,
+                SseCustomerKey { key: None },
+                None,
+            ),
+        )
+        .await;
+        if result.is_err() {
+            release_fifo_readers(&fifo_path);
+        }
+
+        assert!(result.is_ok(), "head_object() blocked on a FIFO");
+        assert!(result.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn check_dir_entry_unreadable_file_warning() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(
+            !nix::unistd::geteuid().is_root(),
+            "tests must not run as root"
+        );
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("unreadable.dat");
+        std::fs::write(&file_path, b"data").unwrap();
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let entry = WalkDir::new(&file_path)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+        let config = build_parallel_listing_test_config(&target_path, "1");
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let storage = build_local_storage_struct(
+            &config,
+            create_pipeline_cancellation_token(),
+            has_warning.clone(),
+        );
+
+        // A regular file that cannot be opened is still reported as an access error.
+        let warning_result = storage.check_dir_entry(&entry, false).await;
+        let error_result = storage.check_dir_entry(&entry, true).await;
+
+        std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(!warning_result.unwrap());
+        assert!(error_result.is_err());
         assert!(has_warning.load(Ordering::SeqCst));
     }
 

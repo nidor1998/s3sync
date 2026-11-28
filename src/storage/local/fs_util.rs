@@ -6,7 +6,6 @@ use anyhow::{Context, Result};
 use aws_sdk_s3::primitives::DateTime;
 use regex::Regex;
 use tempfile::NamedTempFile;
-use tokio::fs::File;
 use tracing::debug;
 
 pub fn check_directory_traversal(key: &str) -> bool {
@@ -18,17 +17,66 @@ fn segment_is_dot_traversal(seg: &str) -> bool {
 }
 
 pub async fn get_file_size(path: &PathBuf) -> Result<u64> {
-    Ok(File::open(path).await?.metadata().await?.len())
+    Ok(regular_file_metadata(path).await?.len())
 }
 
+/// Returns whether `path` (following symlinks) is a regular file.
+///
+/// A regular file is also opened, so that a file that cannot be read is reported as an error.
 pub async fn is_regular_file(path: &PathBuf) -> Result<bool> {
-    Ok(File::open(path).await?.metadata().await?.is_file())
+    if !tokio::fs::metadata(path).await?.is_file() {
+        return Ok(false);
+    }
+
+    open_and_stat_regular_file(path).await?;
+    Ok(true)
 }
 
 pub async fn get_last_modified(path: &PathBuf) -> Result<DateTime> {
     Ok(DateTime::from(
-        File::open(path).await?.metadata().await?.modified()?,
+        regular_file_metadata(path).await?.modified()?,
     ))
+}
+
+/// Returns the metadata of `path` (following symlinks) only if it is a regular file.
+///
+/// The file type is checked with stat(2) before opening, because opening a special file such as
+/// a FIFO for reading blocks until a writer appears, and a socket cannot be opened at all.
+async fn regular_file_metadata(path: &PathBuf) -> std::io::Result<std::fs::Metadata> {
+    if !tokio::fs::metadata(path).await?.is_file() {
+        return Err(not_a_regular_file_error(path));
+    }
+
+    open_and_stat_regular_file(path).await
+}
+
+/// Opens `path` without blocking and returns its metadata, taken from the opened handle, only if
+/// it is a regular file.
+///
+/// The path may be replaced with a FIFO after it was checked with stat(2). On Unix, it is opened
+/// with O_NONBLOCK, so that opening a FIFO returns at once instead of blocking until a writer
+/// appears, and the file type is verified with fstat(2) on the handle that was opened. The handle
+/// is only used for fstat(2) and is closed here, so O_NONBLOCK never affects any read (it has no
+/// effect on regular files anyway).
+async fn open_and_stat_regular_file(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NONBLOCK);
+
+    let metadata = options.open(path).await?.metadata().await?;
+    if !metadata.is_file() {
+        return Err(not_a_regular_file_error(path));
+    }
+
+    Ok(metadata)
+}
+
+fn not_a_regular_file_error(path: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("not a regular file: {}", path.to_string_lossy()),
+    )
 }
 
 pub fn set_last_modified(
@@ -261,6 +309,46 @@ mod tests {
         assert!(!is_key_a_directory("\\dir"));
         assert!(!is_key_a_directory("dir"));
         assert!(!is_key_a_directory("\\dir1\\dir2"));
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn open_and_stat_regular_file_does_not_block_on_fifo() {
+        init_dummy_tracing_subscriber();
+
+        let dir = tempfile::tempdir().unwrap();
+
+        let file_path = dir.path().join("file");
+        std::fs::write(&file_path, b"data").unwrap();
+        assert_eq!(
+            open_and_stat_regular_file(&file_path).await.unwrap().len(),
+            4
+        );
+
+        // The path may be swapped for a FIFO after the stat(2) check. Opening it must neither block
+        // until a writer appears nor succeed.
+        let fifo_path = dir.path().join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed");
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            open_and_stat_regular_file(&fifo_path),
+        )
+        .await;
+        if result.is_err() {
+            // Release the blocked open so that the runtime can shut down.
+            let fifo_path = fifo_path.clone();
+            std::thread::spawn(move || {
+                let _ = std::fs::OpenOptions::new().write(true).open(fifo_path);
+            });
+        }
+
+        let e = result.expect("opening a FIFO blocked").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[tokio::test]

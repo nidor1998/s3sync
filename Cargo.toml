@@ -75,6 +75,9 @@ zeroize_derive = "1.5.0"
 ## But you need to install Lua engine according to your OS.
 mlua = { version = "0.12.3", features = ["lua55", "async", "send", "vendored"], optional = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
 [dev-dependencies]
 nix = { version = "0.32.0", features = ["user", "process", "signal"] }
 once_cell = "1.21.4"

@@ -2578,6 +2578,7 @@ dependencies = [
  "hyper",
  "indicatif",
  "leaky-bucket",
+ "libc",
  "log",
  "md5",
  "mime_guess",
