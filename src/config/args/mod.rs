@@ -207,6 +207,7 @@ const SOURCE_LOCAL_STORAGE_SPECIFIED_WITH_POINT_IN_TIME: &str =
 const POINT_IN_TIME_NOT_SUPPORTED_WITH_EXPRESS_ONEZONE: &str =
     "--point-in-time is not supported with express onezone storage class\n";
 const POINT_IN_TIME_VALUE_INVALID: &str = "--point-in-time value is later than current time\n";
+const POINT_IN_TIME_SPECIFIED_WITH_SYNC_LATEST_OPTION: &str = "--point-in-time cannot be used with --sync-latest-tagging or --sync-latest-object-annotations\n";
 const SOURCE_LOCAL_STORAGE_SPECIFIED_WITH_REPORT_METADATA_SYNC_STATUS: &str =
     "with --report-metadata-sync-status, source storage must be s3://\n";
 const TARGET_LOCAL_STORAGE_SPECIFIED_WITH_REPORT_METADATA_SYNC_STATUS: &str =
@@ -1609,6 +1610,13 @@ impl CLIArgs {
 
         if OffsetDateTime::now_utc() < self.point_in_time.unwrap() {
             return Err(POINT_IN_TIME_VALUE_INVALID.to_string());
+        }
+
+        // These options enable --head-each-target implicitly, which conflicts with
+        // --point-in-time. They are checked by value, not with clap's conflicts_with_all, because
+        // clap treats a value from an environment variable as present even when it is false.
+        if self.sync_latest_tagging || self.sync_latest_object_annotations {
+            return Err(POINT_IN_TIME_SPECIFIED_WITH_SYNC_LATEST_OPTION.to_string());
         }
 
         Ok(())
