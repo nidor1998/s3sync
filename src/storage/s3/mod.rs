@@ -486,7 +486,10 @@ impl S3Storage {
                     }
                 }
 
-                if !list_objects_output.is_truncated().unwrap() {
+                if !has_next_page(
+                    list_objects_output.is_truncated(),
+                    has_marker(list_objects_output.next_continuation_token()),
+                ) {
                     break;
                 }
 
@@ -632,7 +635,10 @@ impl StorageTrait for S3Storage {
                 }
             }
 
-            if !list_objects_output.is_truncated().unwrap() {
+            if !has_next_page(
+                list_objects_output.is_truncated(),
+                has_marker(list_objects_output.next_continuation_token()),
+            ) {
                 break;
             }
 
@@ -715,7 +721,10 @@ impl StorageTrait for S3Storage {
                 return Err(e);
             }
 
-            if !list_object_versions_output.is_truncated().unwrap() {
+            if !has_next_page(
+                list_object_versions_output.is_truncated(),
+                has_marker(list_object_versions_output.next_key_marker()),
+            ) {
                 break;
             }
 
@@ -922,7 +931,10 @@ impl StorageTrait for S3Storage {
                     .collect(),
             );
 
-            if !list_object_versions_output.is_truncated().unwrap() {
+            if !has_next_page(
+                list_object_versions_output.is_truncated(),
+                has_marker(list_object_versions_output.next_key_marker()),
+            ) {
                 break;
             }
 
@@ -1096,6 +1108,7 @@ impl StorageTrait for S3Storage {
     ) -> Result<Vec<ObjectPart>> {
         let mut object_parts = vec![];
         let mut part_number_marker = None;
+        let mut total_parts_count = None;
         loop {
             let object = self
                 .client
@@ -1116,23 +1129,50 @@ impl StorageTrait for S3Storage {
                 .await
                 .context("aws_sdk_s3::client::get_object_attributes() failed.")?;
 
-            // A full object checksum has empty object parts.
-            if object.object_parts().is_none() || object.object_parts().unwrap().parts().is_empty()
-            {
-                return Ok(vec![]);
+            let parts_output = match object.object_parts() {
+                Some(parts_output) if !parts_output.parts().is_empty() => parts_output,
+                // A full object checksum has empty object parts.
+                _ if object_parts.is_empty() => return Ok(vec![]),
+                // An empty later page ends the listing only if the parts already collected are
+                // all of them. Otherwise (e.g. the object changed between pages) the list is
+                // incomplete, and returning it would yield a wrong checksum or chunk layout.
+                // TotalPartsCount is sent as the `PartsCount` element.
+                _ => {
+                    let total_parts_count = object
+                        .object_parts()
+                        .and_then(|parts_output| parts_output.total_parts_count())
+                        .or(total_parts_count);
+                    if total_parts_count
+                        .is_some_and(|total| usize::try_from(total) == Ok(object_parts.len()))
+                    {
+                        break;
+                    }
+                    return Err(anyhow!(
+                        "get_object_attributes() returned an empty later page of object parts \
+                         after {} parts (TotalPartsCount: {:?}). key: {}",
+                        object_parts.len(),
+                        total_parts_count,
+                        key
+                    ));
+                }
+            };
+
+            if parts_output.total_parts_count().is_some() {
+                total_parts_count = parts_output.total_parts_count();
             }
 
-            for part in object.object_parts().unwrap().parts() {
+            for part in parts_output.parts() {
                 object_parts.push(part.clone());
             }
 
-            if !object.object_parts().unwrap().is_truncated().unwrap() {
+            if !has_next_page(
+                parts_output.is_truncated(),
+                has_marker(parts_output.next_part_number_marker()),
+            ) {
                 break;
             }
 
-            part_number_marker = object
-                .object_parts()
-                .unwrap()
+            part_number_marker = parts_output
                 .next_part_number_marker()
                 .map(|marker| marker.to_string());
         }
@@ -1795,6 +1835,20 @@ fn debug_if_match_failed(key: &str, if_match: &Option<String>, e: &impl std::fmt
          if the source storage always rejects If-Match on ranged requests, \
          use --disable-multipart-source-if-match."
     );
+}
+
+// Returns whether a continuation token or next marker is present.
+// An empty element (e.g. `<NextKeyMarker/>`) is parsed as Some(""), which does not count:
+// sending it back would restart the listing from the beginning.
+fn has_marker(marker: Option<&str>) -> bool {
+    marker.is_some_and(|marker| !marker.is_empty())
+}
+
+// Returns whether a paginated S3 response has another page.
+// Some S3-compatible endpoints omit IsTruncated; in that case, continue only
+// if the response carries a continuation token or next marker.
+fn has_next_page(is_truncated: Option<bool>, has_next_marker: bool) -> bool {
+    is_truncated.unwrap_or(has_next_marker)
 }
 
 #[cfg(test)]
@@ -2652,5 +2706,360 @@ mod tests {
                     .unwrap(),
             )
             .try_init();
+    }
+
+    mod paging {
+        use super::*;
+        use aws_sdk_s3::config::{BehaviorVersion, Credentials, Region};
+        use aws_smithy_runtime_api::client::http::{
+            HttpClient, HttpConnector, HttpConnectorFuture, HttpConnectorSettings,
+            SharedHttpConnector,
+        };
+        use aws_smithy_runtime_api::client::orchestrator::HttpRequest;
+        use aws_smithy_runtime_api::client::result::ConnectorError;
+        use aws_smithy_runtime_api::client::runtime_components::RuntimeComponents;
+        use aws_smithy_runtime_api::http::{Response, StatusCode};
+        use aws_smithy_types::body::SdkBody;
+        use aws_smithy_types::retry::RetryConfig;
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        // An HTTP client that replays canned XML responses in order.
+        #[derive(Debug, Clone)]
+        struct ReplayHttpClient {
+            responses: Arc<Mutex<VecDeque<String>>>,
+            request_count: Arc<Mutex<usize>>,
+        }
+
+        impl ReplayHttpClient {
+            fn new(responses: Vec<&str>) -> Self {
+                Self {
+                    responses: Arc::new(Mutex::new(
+                        responses.into_iter().map(|r| r.to_string()).collect(),
+                    )),
+                    request_count: Arc::new(Mutex::new(0)),
+                }
+            }
+
+            fn request_count(&self) -> usize {
+                *self.request_count.lock().unwrap()
+            }
+        }
+
+        impl HttpConnector for ReplayHttpClient {
+            fn call(&self, _request: HttpRequest) -> HttpConnectorFuture {
+                *self.request_count.lock().unwrap() += 1;
+                match self.responses.lock().unwrap().pop_front() {
+                    Some(body) => HttpConnectorFuture::ready(Ok(Response::new(
+                        StatusCode::try_from(200).unwrap(),
+                        SdkBody::from(body),
+                    ))),
+                    None => HttpConnectorFuture::ready(Err(ConnectorError::other(
+                        "no more canned responses".into(),
+                        None,
+                    ))),
+                }
+            }
+        }
+
+        impl HttpClient for ReplayHttpClient {
+            fn http_connector(
+                &self,
+                _settings: &HttpConnectorSettings,
+                _components: &RuntimeComponents,
+            ) -> SharedHttpConnector {
+                SharedHttpConnector::new(self.clone())
+            }
+        }
+
+        async fn create_replay_storage(
+            http_client: &ReplayHttpClient,
+            max_parallel_listings: &str,
+        ) -> Storage {
+            let args = vec![
+                "s3sync",
+                "--source-access-key",
+                "source_access_key",
+                "--source-secret-access-key",
+                "source_secret_access_key",
+                "--target-access-key",
+                "target_access_key",
+                "--target-secret-access-key",
+                "target_secret_access_key",
+                "--max-parallel-listings",
+                max_parallel_listings,
+                "s3://source-bucket",
+                "s3://target-bucket",
+            ];
+            let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+            let (stats_sender, _) = async_channel::unbounded();
+
+            let s3_config = aws_sdk_s3::Config::builder()
+                .behavior_version(BehaviorVersion::latest())
+                .region(Region::new("us-east-1"))
+                .credentials_provider(Credentials::new("a", "b", None, None, "test"))
+                .retry_config(RetryConfig::disabled())
+                .http_client(http_client.clone())
+                .build();
+
+            S3Storage::boxed_new(
+                config.clone(),
+                config.source.clone(),
+                create_pipeline_cancellation_token(),
+                stats_sender,
+                Some(Arc::new(Client::from_conf(s3_config))),
+                None,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+        }
+
+        const XML_HEADER: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
+
+        fn object_parts_response(parts: &[(i32, i64)], paging: &str) -> String {
+            let parts_xml: String = parts
+                .iter()
+                .map(|(n, size)| {
+                    format!("<Part><PartNumber>{n}</PartNumber><Size>{size}</Size></Part>")
+                })
+                .collect();
+            format!(
+                r#"{XML_HEADER}<GetObjectAttributesResponse xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ObjectParts>{paging}{parts_xml}</ObjectParts></GetObjectAttributesResponse>"#
+            )
+        }
+
+        async fn get_parts(storage: &Storage) -> Result<Vec<ObjectPart>> {
+            storage
+                .get_object_parts_attributes(
+                    "key1",
+                    None,
+                    1000,
+                    None,
+                    SseCustomerKey { key: None },
+                    None,
+                )
+                .await
+        }
+
+        #[test]
+        fn has_next_page_test() {
+            assert!(has_next_page(Some(true), true));
+            assert!(has_next_page(Some(true), false));
+            assert!(!has_next_page(Some(false), true));
+            assert!(!has_next_page(Some(false), false));
+            assert!(has_next_page(None, true));
+            assert!(!has_next_page(None, false));
+        }
+
+        #[test]
+        fn has_marker_test() {
+            assert!(has_marker(Some("token")));
+            assert!(!has_marker(Some("")));
+            assert!(!has_marker(None));
+        }
+
+        #[tokio::test]
+        async fn get_object_parts_attributes_keeps_parts_on_empty_later_page() {
+            init_dummy_tracing_subscriber();
+
+            let first = object_parts_response(
+                &[(1, 5), (2, 5)],
+                "<PartsCount>2</PartsCount><IsTruncated>true</IsTruncated><NextPartNumberMarker>2</NextPartNumberMarker>",
+            );
+            let second = object_parts_response(&[], "<IsTruncated>false</IsTruncated>");
+            let http_client = ReplayHttpClient::new(vec![&first, &second]);
+            let storage = create_replay_storage(&http_client, "1").await;
+
+            let parts = get_parts(&storage).await.unwrap();
+            assert_eq!(parts.len(), 2);
+            assert_eq!(http_client.request_count(), 2);
+        }
+
+        #[tokio::test]
+        async fn get_object_parts_attributes_incomplete_parts_on_empty_later_page_is_error() {
+            init_dummy_tracing_subscriber();
+
+            // TotalPartsCount says 3 parts, but the later page is empty after 2 parts
+            // (e.g. the object was overwritten between pages).
+            let first = object_parts_response(
+                &[(1, 5), (2, 5)],
+                "<PartsCount>3</PartsCount><IsTruncated>true</IsTruncated><NextPartNumberMarker>2</NextPartNumberMarker>",
+            );
+            let second = object_parts_response(&[], "<IsTruncated>false</IsTruncated>");
+            let http_client = ReplayHttpClient::new(vec![&first, &second]);
+            let storage = create_replay_storage(&http_client, "1").await;
+
+            assert!(get_parts(&storage).await.is_err());
+            assert_eq!(http_client.request_count(), 2);
+        }
+
+        #[tokio::test]
+        async fn get_object_parts_attributes_empty_later_page_without_total_parts_count_is_error() {
+            init_dummy_tracing_subscriber();
+
+            let first = object_parts_response(
+                &[(1, 5), (2, 5)],
+                "<IsTruncated>true</IsTruncated><NextPartNumberMarker>2</NextPartNumberMarker>",
+            );
+            let second = object_parts_response(&[], "<IsTruncated>false</IsTruncated>");
+            let http_client = ReplayHttpClient::new(vec![&first, &second]);
+            let storage = create_replay_storage(&http_client, "1").await;
+
+            assert!(get_parts(&storage).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn get_object_parts_attributes_empty_next_marker_without_is_truncated() {
+            init_dummy_tracing_subscriber();
+
+            let first = object_parts_response(&[(1, 5)], "<NextPartNumberMarker/>");
+            let http_client = ReplayHttpClient::new(vec![&first]);
+            let storage = create_replay_storage(&http_client, "1").await;
+
+            let parts = get_parts(&storage).await.unwrap();
+            assert_eq!(parts.len(), 1);
+            assert_eq!(http_client.request_count(), 1);
+        }
+
+        #[tokio::test]
+        async fn get_object_parts_attributes_empty_first_page_returns_empty() {
+            init_dummy_tracing_subscriber();
+
+            let first = object_parts_response(&[], "<IsTruncated>false</IsTruncated>");
+            let http_client = ReplayHttpClient::new(vec![&first]);
+            let storage = create_replay_storage(&http_client, "1").await;
+
+            assert!(get_parts(&storage).await.unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn get_object_parts_attributes_without_is_truncated() {
+            init_dummy_tracing_subscriber();
+
+            let first =
+                object_parts_response(&[(1, 5)], "<NextPartNumberMarker>1</NextPartNumberMarker>");
+            let second = object_parts_response(&[(2, 5)], "");
+            let http_client = ReplayHttpClient::new(vec![&first, &second]);
+            let storage = create_replay_storage(&http_client, "1").await;
+
+            let parts = get_parts(&storage).await.unwrap();
+            assert_eq!(parts.len(), 2);
+            assert_eq!(http_client.request_count(), 2);
+        }
+
+        const LIST_OBJECTS_WITHOUT_IS_TRUNCATED: &str = r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>source-bucket</Name><Prefix></Prefix><KeyCount>1</KeyCount><MaxKeys>1000</MaxKeys><Contents><Key>key1</Key><LastModified>2020-01-01T00:00:00.000Z</LastModified><ETag>"etag"</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>"#;
+
+        #[tokio::test]
+        async fn list_objects_without_is_truncated() {
+            init_dummy_tracing_subscriber();
+
+            // "1" exercises sequential listing, "2" parallel listing.
+            for max_parallel_listings in ["1", "2"] {
+                let http_client = ReplayHttpClient::new(vec![LIST_OBJECTS_WITHOUT_IS_TRUNCATED]);
+                let storage = create_replay_storage(&http_client, max_parallel_listings).await;
+                let (sender, receiver) = async_channel::unbounded();
+
+                storage
+                    .list_objects(&sender, 1000, false, false)
+                    .await
+                    .unwrap();
+                assert_eq!(receiver.len(), 1);
+                assert_eq!(http_client.request_count(), 1);
+            }
+        }
+
+        #[tokio::test]
+        async fn list_objects_empty_continuation_token_without_is_truncated() {
+            init_dummy_tracing_subscriber();
+
+            let response = LIST_OBJECTS_WITHOUT_IS_TRUNCATED.replace(
+                "</ListBucketResult>",
+                "<NextContinuationToken></NextContinuationToken></ListBucketResult>",
+            );
+            // "1" exercises sequential listing, "2" parallel listing.
+            for max_parallel_listings in ["1", "2"] {
+                let http_client = ReplayHttpClient::new(vec![&response]);
+                let storage = create_replay_storage(&http_client, max_parallel_listings).await;
+                let (sender, receiver) = async_channel::unbounded();
+
+                storage
+                    .list_objects(&sender, 1000, false, false)
+                    .await
+                    .unwrap();
+                assert_eq!(receiver.len(), 1);
+                assert_eq!(http_client.request_count(), 1);
+            }
+        }
+
+        const LIST_OBJECT_VERSIONS_WITHOUT_IS_TRUNCATED: &str = r#"<?xml version="1.0" encoding="UTF-8"?><ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>source-bucket</Name><Prefix></Prefix><KeyMarker></KeyMarker><VersionIdMarker></VersionIdMarker><MaxKeys>1000</MaxKeys><Version><Key>key1</Key><VersionId>v1</VersionId><IsLatest>true</IsLatest><LastModified>2020-01-01T00:00:00.000Z</LastModified><ETag>"etag"</ETag><Size>1</Size><StorageClass>STANDARD</StorageClass></Version></ListVersionsResult>"#;
+
+        #[tokio::test]
+        async fn list_object_versions_without_is_truncated() {
+            init_dummy_tracing_subscriber();
+
+            let http_client =
+                ReplayHttpClient::new(vec![LIST_OBJECT_VERSIONS_WITHOUT_IS_TRUNCATED]);
+            let storage = create_replay_storage(&http_client, "1").await;
+            let (sender, receiver) = async_channel::unbounded();
+
+            storage
+                .list_object_versions(&sender, 1000, false)
+                .await
+                .unwrap();
+            assert_eq!(receiver.len(), 1);
+            assert_eq!(http_client.request_count(), 1);
+        }
+
+        #[tokio::test]
+        async fn get_object_versions_without_is_truncated() {
+            init_dummy_tracing_subscriber();
+
+            let http_client =
+                ReplayHttpClient::new(vec![LIST_OBJECT_VERSIONS_WITHOUT_IS_TRUNCATED]);
+            let storage = create_replay_storage(&http_client, "1").await;
+
+            let versions = storage.get_object_versions("key1", 1000).await.unwrap();
+            assert_eq!(versions.len(), 1);
+            assert_eq!(http_client.request_count(), 1);
+        }
+
+        fn list_object_versions_with_empty_next_key_marker() -> String {
+            LIST_OBJECT_VERSIONS_WITHOUT_IS_TRUNCATED.replace(
+                "</ListVersionsResult>",
+                "<NextKeyMarker/><NextVersionIdMarker/></ListVersionsResult>",
+            )
+        }
+
+        #[tokio::test]
+        async fn list_object_versions_empty_next_key_marker_without_is_truncated() {
+            init_dummy_tracing_subscriber();
+
+            let response = list_object_versions_with_empty_next_key_marker();
+            let http_client = ReplayHttpClient::new(vec![&response]);
+            let storage = create_replay_storage(&http_client, "1").await;
+            let (sender, receiver) = async_channel::unbounded();
+
+            storage
+                .list_object_versions(&sender, 1000, false)
+                .await
+                .unwrap();
+            assert_eq!(receiver.len(), 1);
+            assert_eq!(http_client.request_count(), 1);
+        }
+
+        #[tokio::test]
+        async fn get_object_versions_empty_next_key_marker_without_is_truncated() {
+            init_dummy_tracing_subscriber();
+
+            let response = list_object_versions_with_empty_next_key_marker();
+            let http_client = ReplayHttpClient::new(vec![&response]);
+            let storage = create_replay_storage(&http_client, "1").await;
+
+            let versions = storage.get_object_versions("key1", 1000).await.unwrap();
+            assert_eq!(versions.len(), 1);
+            assert_eq!(http_client.request_count(), 1);
+        }
     }
 }
