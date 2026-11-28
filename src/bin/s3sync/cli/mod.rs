@@ -157,11 +157,11 @@ mod tests {
     use super::*;
     use crate::cli::ui_config::{is_progress_indicator_needed, is_show_result_needed};
     use s3sync::config::args::parse_from_args;
-    use std::time::Duration;
 
     #[tokio::test]
     async fn run_pipeline() {
         init_dummy_tracing_subscriber();
+        let _lock = ctrl_c_handler::TEST_CTRL_C_LOCK.lock().await;
 
         let args = vec![
             "s3sync",
@@ -232,6 +232,7 @@ mod tests {
     #[cfg(e2e_test_dangerous_simulations)]
     async fn test_user_defined_callback() {
         init_dummy_tracing_subscriber();
+        let _lock = ctrl_c_handler::TEST_CTRL_C_LOCK.lock().await;
 
         let args = vec![
             "s3sync",
@@ -248,6 +249,7 @@ mod tests {
     #[tokio::test]
     async fn run_pipeline_with_report() {
         init_dummy_tracing_subscriber();
+        let _lock = ctrl_c_handler::TEST_CTRL_C_LOCK.lock().await;
 
         let args = vec![
             "s3sync",
@@ -265,6 +267,7 @@ mod tests {
     #[tokio::test]
     async fn run_pipeline_with_show_no_progress() {
         init_dummy_tracing_subscriber();
+        let _lock = ctrl_c_handler::TEST_CTRL_C_LOCK.lock().await;
 
         let args = vec![
             "s3sync",
@@ -284,9 +287,7 @@ mod tests {
     #[tokio::test]
     async fn run_pipeline_error() {
         init_dummy_tracing_subscriber();
-
-        // wait for signal test to finish
-        tokio::time::sleep(Duration::from_millis(5000)).await;
+        let _lock = ctrl_c_handler::TEST_CTRL_C_LOCK.lock().await;
 
         let args = vec![
             "s3sync",
