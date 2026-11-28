@@ -320,11 +320,9 @@ impl Pipeline {
             .await
             .unwrap();
         } else if self.config.point_in_time.is_some() {
-            self.terminate(self.sync_objects(
-                self.pack_objects_at_point_in_time(self.filter_objects(self.list_source())),
-            ))
-            .await
-            .unwrap();
+            self.terminate(self.sync_objects(self.objects_at_point_in_time(self.list_source())))
+                .await
+                .unwrap();
         } else {
             self.terminate(self.sync_objects(self.filter_objects(
                 self.aggregate_keys_if_necessary(
@@ -671,7 +669,20 @@ impl Pipeline {
         new_receiver
     }
 
-    fn pack_objects_at_point_in_time(
+    fn objects_at_point_in_time(
+        &self,
+        source_objects: Receiver<S3syncObject>,
+    ) -> Receiver<S3syncObject> {
+        // Resolve the version at the point in time first, then filter that single resolved
+        // version. Filtering individual versions before resolving would let an older
+        // version (or a filtered-out delete marker's predecessor) take the place of the
+        // object that actually existed at the point in time.
+        self.pack_object_versions(
+            self.filter_objects(self.resolve_objects_at_point_in_time(source_objects)),
+        )
+    }
+
+    fn resolve_objects_at_point_in_time(
         &self,
         target_objects: Receiver<S3syncObject>,
     ) -> Receiver<S3syncObject> {
@@ -1721,6 +1732,138 @@ mod tests {
         .await;
 
         assert_eq!(receiver.len(), TEST_SOURCE_OBJECTS_COUNT);
+    }
+
+    fn object_version(key: &str, version_id: &str, size: i64, secs: i64) -> S3syncObject {
+        S3syncObject::Versioning(
+            aws_sdk_s3::types::ObjectVersion::builder()
+                .key(key)
+                .version_id(version_id)
+                .size(size)
+                .last_modified(aws_smithy_types::DateTime::from_secs(secs))
+                .is_latest(false)
+                .build(),
+        )
+    }
+
+    fn delete_marker(key: &str, version_id: &str, secs: i64) -> S3syncObject {
+        S3syncObject::DeleteMarker(
+            aws_sdk_s3::types::DeleteMarkerEntry::builder()
+                .key(key)
+                .version_id(version_id)
+                .last_modified(aws_smithy_types::DateTime::from_secs(secs))
+                .is_latest(true)
+                .build(),
+        )
+    }
+
+    // Runs the point-in-time stages over the given source versions and returns the
+    // (key, version_id) of every resolved object that reaches the syncer.
+    async fn run_point_in_time_stages(
+        filter_args: Vec<&str>,
+        source_objects: Vec<S3syncObject>,
+    ) -> Vec<(String, String)> {
+        let mut args = vec![
+            "s3sync",
+            "--source-access-key",
+            "source_access_key",
+            "--source-secret-access-key",
+            "source_secret_access_key",
+            "--target-access-key",
+            "target_access_key",
+            "--target-secret-access-key",
+            "target_secret_access_key",
+            "--point-in-time",
+            "2025-01-01T00:00:00Z",
+        ];
+        args.extend(filter_args);
+        args.extend(["s3://source-bucket", "s3://target-bucket"]);
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+
+        let pipeline = Pipeline::new(config, create_pipeline_cancellation_token()).await;
+
+        let (sender, receiver) = async_channel::bounded::<S3syncObject>(1000);
+        for object in source_objects {
+            sender.send(object).await.unwrap();
+        }
+        sender.close();
+
+        let output = pipeline.objects_at_point_in_time(receiver);
+        let mut resolved = vec![];
+        while let Ok(object) = output.recv().await {
+            for version in crate::types::unpack_object_versions(&object) {
+                resolved.push((
+                    version.key().to_string(),
+                    version.version_id().unwrap().to_string(),
+                ));
+            }
+        }
+        // The stage wrappers record their errors after the output is closed.
+        pipeline.wait_for_stage_tasks().await;
+        assert!(!pipeline.has_error());
+
+        resolved
+    }
+
+    // 2024-01-01T00:00:00Z and 2024-06-01T00:00:00Z
+    const SECS_2024_01_01: i64 = 1_704_067_200;
+    const SECS_2024_06_01: i64 = 1_717_200_000;
+
+    #[tokio::test]
+    async fn point_in_time_filters_apply_to_resolved_version() {
+        init_dummy_tracing_subscriber();
+
+        // The version current at the point in time is "a-v2" (10 bytes). It is filtered out
+        // by size, so the key must be skipped instead of falling back to the older "a-v1".
+        let resolved = run_point_in_time_stages(
+            vec!["--filter-larger-size", "100"],
+            vec![
+                object_version("a", "a-v1", 1000, SECS_2024_01_01),
+                object_version("a", "a-v2", 10, SECS_2024_06_01),
+                object_version("b", "b-v1", 10, SECS_2024_01_01),
+                object_version("b", "b-v2", 1000, SECS_2024_06_01),
+            ],
+        )
+        .await;
+
+        assert_eq!(resolved, vec![("b".to_string(), "b-v2".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn point_in_time_filtered_delete_marker_does_not_resurrect_object() {
+        init_dummy_tracing_subscriber();
+
+        // "a" is deleted at the point in time. The delete marker is outside the mtime filter
+        // window, but that must not make the older version "a-v1" visible again.
+        let resolved = run_point_in_time_stages(
+            vec!["--filter-mtime-before", "2024-03-01T00:00:00Z"],
+            vec![
+                object_version("a", "a-v1", 1000, SECS_2024_01_01),
+                delete_marker("a", "a-dm", SECS_2024_06_01),
+                object_version("b", "b-v1", 1000, SECS_2024_01_01),
+            ],
+        )
+        .await;
+
+        assert_eq!(resolved, vec![("b".to_string(), "b-v1".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn point_in_time_without_filters_resolves_latest_version() {
+        init_dummy_tracing_subscriber();
+
+        let resolved = run_point_in_time_stages(
+            vec![],
+            vec![
+                object_version("a", "a-v1", 1000, SECS_2024_01_01),
+                object_version("a", "a-v2", 10, SECS_2024_06_01),
+                object_version("b", "b-v1", 1000, SECS_2024_01_01),
+                delete_marker("b", "b-dm", SECS_2024_06_01),
+            ],
+        )
+        .await;
+
+        assert_eq!(resolved, vec![("a".to_string(), "a-v2".to_string())]);
     }
 
     #[tokio::test]

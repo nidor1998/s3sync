@@ -2,7 +2,6 @@ use crate::types::datetime::{Rfc3339Ext, to_time_millis};
 use anyhow::Result;
 use tracing::{debug, error};
 
-use crate::types;
 use crate::types::ObjectVersions;
 
 use super::stage::Stage;
@@ -52,7 +51,7 @@ impl ObjectPointInTimePacker {
 
                             if !previous_key.is_empty() && previous_key != key {
                                 if !object_versions.is_empty() {
-                                    self.send_object_versions(&previous_key, &object_versions).await?;
+                                    self.send_resolved_version(&object_versions).await?;
                                 }
                                 object_versions.clear()
                             }
@@ -97,8 +96,7 @@ impl ObjectPointInTimePacker {
                         },
                         Err(_) => {
                             if !object_versions.is_empty() {
-                                let key = object_versions[0].key().to_string();
-                                self.send_object_versions(&key, &object_versions).await?;
+                                self.send_resolved_version(&object_versions).await?;
                             }
 
                             debug!("object point-in-time packer has been completed.");
@@ -114,14 +112,13 @@ impl ObjectPointInTimePacker {
         }
     }
 
-    async fn send_object_versions(
-        &self,
-        key: &str,
-        object_versions: &ObjectVersions,
-    ) -> Result<()> {
-        let packed_versions = types::pack_object_versions(key, object_versions);
-
-        self.base.send(packed_versions).await?;
+    // Sends the version resolved at the point in time unpacked, so that the filters see the
+    // resolved version itself. The pipeline packs it after filtering.
+    async fn send_resolved_version(&self, object_versions: &ObjectVersions) -> Result<()> {
+        // At most one version (the latest at the point in time) is kept per key.
+        for object in object_versions {
+            self.base.send(object.clone()).await?;
+        }
         Ok(())
     }
 }
