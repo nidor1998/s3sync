@@ -34,143 +34,92 @@ impl LuaEventCallback {
         let lua_script = std::fs::read(script_path)?;
         self.lua.load_and_compile(&String::from_utf8(lua_script)?)
     }
+
+    fn build_event_table(&self, event_data: &EventData) -> mlua::Result<mlua::Table> {
+        let table = self.lua.get_engine().create_table()?;
+        table.set("event_type", event_data.event_type.bits())?;
+        table.set("dry_run", event_data.dry_run)?;
+        table.set("key", event_data.key.clone())?;
+        table.set("source_version_id", event_data.source_version_id.clone())?;
+        table.set("target_version_id", event_data.target_version_id.clone())?;
+        table.set(
+            "source_last_modified",
+            event_data.source_last_modified.map(|dt| dt.to_string()),
+        )?;
+        table.set(
+            "target_last_modified",
+            event_data.target_last_modified.map(|dt| dt.to_string()),
+        )?;
+        table.set("source_size", event_data.source_size)?;
+        table.set("target_size", event_data.target_size)?;
+        table.set(
+            "checksum_algorithm",
+            event_data
+                .checksum_algorithm
+                .as_ref()
+                .map(|alg| alg.to_string()),
+        )?;
+        table.set("source_checksum", event_data.source_checksum.clone())?;
+        table.set("target_checksum", event_data.target_checksum.clone())?;
+        table.set("source_etag", event_data.source_etag.clone())?;
+        table.set("target_etag", event_data.target_etag.clone())?;
+        table.set(
+            "source_content_type",
+            event_data.source_content_type.clone(),
+        )?;
+        table.set(
+            "source_user_defined_metadata",
+            event_data.source_user_defined_metadata.clone(),
+        )?;
+        table.set("source_tagging", event_data.source_tagging.clone())?;
+        table.set("byte_written", event_data.byte_written)?;
+        table.set("upload_id", event_data.upload_id.clone())?;
+        table.set("part_number", event_data.part_number)?;
+        table.set("message", event_data.message.clone())?;
+        table.set("stats_transferred_byte", event_data.stats_transferred_byte)?;
+        table.set(
+            "stats_transferred_byte_per_sec",
+            event_data.stats_transferred_byte_per_sec,
+        )?;
+        table.set(
+            "stats_transferred_object",
+            event_data.stats_transferred_object,
+        )?;
+        table.set(
+            "stats_transferred_object_per_sec",
+            event_data.stats_transferred_object_per_sec,
+        )?;
+        table.set("stats_etag_verified", event_data.stats_etag_verified)?;
+        table.set("stats_etag_mismatch", event_data.stats_etag_mismatch)?;
+        table.set(
+            "stats_checksum_verified",
+            event_data.stats_checksum_verified,
+        )?;
+        table.set(
+            "stats_checksum_mismatch",
+            event_data.stats_checksum_mismatch,
+        )?;
+        table.set("annotation_name", event_data.annotation_name.clone())?;
+        table.set("stats_deleted", event_data.stats_deleted)?;
+        table.set("stats_skipped", event_data.stats_skipped)?;
+        table.set("stats_error", event_data.stats_error)?;
+        table.set("stats_warning", event_data.stats_warning)?;
+        table.set("stats_duration_sec", event_data.stats_duration_sec)?;
+
+        Ok(table)
+    }
 }
 
 #[async_trait]
 impl EventCallback for LuaEventCallback {
     async fn on_event(&mut self, event_data: EventData) {
-        let event_data_lua = self.lua.get_engine().create_table().unwrap();
-        event_data_lua
-            .set("event_type", event_data.event_type.bits())
-            .unwrap();
-        event_data_lua.set("dry_run", event_data.dry_run).unwrap();
-        event_data_lua.set("key", event_data.key.clone()).unwrap();
-        event_data_lua
-            .set("source_version_id", event_data.source_version_id.clone())
-            .unwrap();
-        event_data_lua
-            .set("target_version_id", event_data.target_version_id.clone())
-            .unwrap();
-        event_data_lua
-            .set(
-                "source_last_modified",
-                event_data.source_last_modified.map(|dt| dt.to_string()),
-            )
-            .unwrap();
-        event_data_lua
-            .set(
-                "target_last_modified",
-                event_data.target_last_modified.map(|dt| dt.to_string()),
-            )
-            .unwrap();
-        event_data_lua
-            .set("source_size", event_data.source_size)
-            .unwrap();
-        event_data_lua
-            .set("target_size", event_data.target_size)
-            .unwrap();
-        event_data_lua
-            .set(
-                "checksum_algorithm",
-                event_data.checksum_algorithm.map(|alg| alg.to_string()),
-            )
-            .unwrap();
-        event_data_lua
-            .set("source_checksum", event_data.source_checksum.clone())
-            .unwrap();
-        event_data_lua
-            .set("target_checksum", event_data.target_checksum.clone())
-            .unwrap();
-        event_data_lua
-            .set("source_etag", event_data.source_etag.clone())
-            .unwrap();
-        event_data_lua
-            .set("target_etag", event_data.target_etag.clone())
-            .unwrap();
-        event_data_lua
-            .set(
-                "source_content_type",
-                event_data.source_content_type.clone(),
-            )
-            .unwrap();
-        event_data_lua
-            .set(
-                "source_user_defined_metadata",
-                event_data.source_user_defined_metadata.clone(),
-            )
-            .unwrap();
-        event_data_lua
-            .set("source_tagging", event_data.source_tagging.clone())
-            .unwrap();
-        event_data_lua
-            .set("byte_written", event_data.byte_written)
-            .unwrap();
-        event_data_lua
-            .set("upload_id", event_data.upload_id.clone())
-            .unwrap();
-        event_data_lua
-            .set("part_number", event_data.part_number)
-            .unwrap();
-        event_data_lua
-            .set("message", event_data.message.clone())
-            .unwrap();
-        event_data_lua
-            .set("stats_transferred_byte", event_data.stats_transferred_byte)
-            .unwrap();
-        event_data_lua
-            .set(
-                "stats_transferred_byte_per_sec",
-                event_data.stats_transferred_byte_per_sec,
-            )
-            .unwrap();
-        event_data_lua
-            .set(
-                "stats_transferred_object",
-                event_data.stats_transferred_object,
-            )
-            .unwrap();
-        event_data_lua
-            .set(
-                "stats_transferred_object_per_sec",
-                event_data.stats_transferred_object_per_sec,
-            )
-            .unwrap();
-        event_data_lua
-            .set("stats_etag_verified", event_data.stats_etag_verified)
-            .unwrap();
-        event_data_lua
-            .set("stats_etag_mismatch", event_data.stats_etag_mismatch)
-            .unwrap();
-        event_data_lua
-            .set(
-                "stats_checksum_verified",
-                event_data.stats_checksum_verified,
-            )
-            .unwrap();
-        event_data_lua
-            .set(
-                "stats_checksum_mismatch",
-                event_data.stats_checksum_mismatch,
-            )
-            .unwrap();
-        event_data_lua
-            .set("annotation_name", event_data.annotation_name.clone())
-            .unwrap();
-        event_data_lua
-            .set("stats_deleted", event_data.stats_deleted)
-            .unwrap();
-        event_data_lua
-            .set("stats_skipped", event_data.stats_skipped)
-            .unwrap();
-        event_data_lua
-            .set("stats_error", event_data.stats_error)
-            .unwrap();
-        event_data_lua
-            .set("stats_warning", event_data.stats_warning)
-            .unwrap();
-        event_data_lua
-            .set("stats_duration_sec", event_data.stats_duration_sec)
-            .unwrap();
+        let event_data_lua = match self.build_event_table(&event_data) {
+            Ok(table) => table,
+            Err(e) => {
+                warn!("Failed to build Lua event data table: {}", e);
+                return;
+            }
+        };
 
         self.lua.reset_deadline();
 
@@ -216,6 +165,26 @@ mod tests {
         event_data.target_last_modified = Some(aws_sdk_s3::primitives::DateTime::from_secs(2));
         event_data.source_size = Some(6);
         event_data.target_size = Some(6);
+
+        callback.on_event(event_data).await;
+    }
+
+    #[tokio::test]
+    async fn on_event_does_not_panic_when_memory_limit_exhausted() {
+        let mut callback = LuaEventCallback::new(8 * 1024 * 1024, false, false, 5000);
+        callback
+            .load_and_compile("./test_data/script/event_callback.lua")
+            .unwrap();
+
+        // Leave almost no headroom so building the event table fails.
+        let engine = callback.lua.get_engine();
+        engine.gc_collect().unwrap();
+        engine.gc_collect().unwrap();
+        engine.set_memory_limit(engine.used_memory()).unwrap();
+        assert!(engine.create_table().is_err());
+
+        let mut event_data = EventData::new(EventType::SYNC_COMPLETE);
+        event_data.key = Some("key1".to_string());
 
         callback.on_event(event_data).await;
     }
