@@ -8,6 +8,16 @@ use s3sync::types::token::PipelineCancellationToken;
 
 static CTRL_C_RECEIVED: AtomicBool = AtomicBool::new(false);
 
+/// Serializes tests that depend on the process-wide Ctrl-C state.
+///
+/// `CTRL_C_RECEIVED` is global, and a real SIGINT is delivered to every
+/// `signal::ctrl_c()` listener in the process. A test that raises SIGINT or
+/// sets the flag would otherwise make a concurrently running `cli::run()`
+/// observe it and call `std::process::exit(130)`, killing the whole test
+/// binary. Every such test must hold this lock for its whole duration.
+#[cfg(test)]
+pub(super) static TEST_CTRL_C_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub fn is_ctrl_c_received() -> bool {
     CTRL_C_RECEIVED.load(Ordering::SeqCst)
 }
@@ -36,16 +46,9 @@ pub fn spawn_ctrl_c_handler(cancellation_token: PipelineCancellationToken) -> Jo
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use once_cell::sync::Lazy;
-    use tokio::sync::Semaphore;
-
     use s3sync::types::token;
 
     use super::*;
-
-    static SEMAPHORE: Lazy<Arc<Semaphore>> = Lazy::new(|| Arc::new(Semaphore::new(1)));
 
     #[tokio::test]
     #[cfg(target_family = "unix")]
@@ -54,7 +57,7 @@ mod tests {
 
         init_dummy_tracing_subscriber();
 
-        let _semaphore = SEMAPHORE.clone().acquire_owned().await.unwrap();
+        let _lock = TEST_CTRL_C_LOCK.lock().await;
         CTRL_C_RECEIVED.store(false, Ordering::SeqCst);
 
         let cancellation_token = token::create_pipeline_cancellation_token();
@@ -81,7 +84,7 @@ mod tests {
     async fn ctrl_c_handler_handles_cancellation_token() {
         init_dummy_tracing_subscriber();
 
-        let _semaphore = SEMAPHORE.clone().acquire_owned().await.unwrap();
+        let _lock = TEST_CTRL_C_LOCK.lock().await;
         CTRL_C_RECEIVED.store(false, Ordering::SeqCst);
 
         let cancellation_token = token::create_pipeline_cancellation_token();
@@ -99,7 +102,7 @@ mod tests {
     async fn is_ctrl_c_received_reflects_flag_state() {
         init_dummy_tracing_subscriber();
 
-        let _semaphore = SEMAPHORE.clone().acquire_owned().await.unwrap();
+        let _lock = TEST_CTRL_C_LOCK.lock().await;
 
         CTRL_C_RECEIVED.store(false, Ordering::SeqCst);
         assert!(!is_ctrl_c_received());
