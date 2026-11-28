@@ -43,6 +43,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
     fn with_value_over_5gib() {
         init_dummy_tracing_subscriber();
 
@@ -61,6 +62,27 @@ mod tests {
         let config = build_config_from_args(args).unwrap();
 
         assert_eq!(config.lua_vm_memory_limit, 6 * 1024 * 1024 * 1024);
+    }
+
+    // On 32-bit platforms, a limit above usize::MAX must be rejected instead of wrapping.
+    #[test]
+    #[cfg(target_pointer_width = "32")]
+    fn with_value_over_usize_max() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--source-profile",
+            "source_profile",
+            "--target-profile",
+            "target_profile",
+            "--lua-vm-memory-limit",
+            "6GiB",
+            "s3://source-bucket/source_key",
+            "s3://target-bucket/target_key",
+        ];
+
+        assert!(build_config_from_args(args).is_err());
     }
 
     fn init_dummy_tracing_subscriber() {

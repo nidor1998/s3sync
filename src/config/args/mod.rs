@@ -2123,7 +2123,9 @@ impl TryFrom<CLIArgs> for Config {
                 let filter_callback_lua_script = value.filter_callback_lua_script.clone();
                 let allow_lua_os_library = value.allow_lua_os_library;
                 let allow_lua_unsafe_vm = value.allow_lua_unsafe_vm;
-                let lua_vm_memory_limit = human_bytes::parse_human_bytes_without_limit(&value.lua_vm_memory_limit)? as usize;
+                // `as usize` would silently wrap on 32-bit platforms.
+                let lua_vm_memory_limit = usize::try_from(human_bytes::parse_human_bytes_without_limit(&value.lua_vm_memory_limit)?)
+                    .map_err(|_| format!("--lua-vm-memory-limit must be smaller than or equal to {} bytes on this platform", usize::MAX))?;
                 let lua_callback_timeout_milliseconds = value.lua_callback_timeout_milliseconds;
             } else {
                 let preprocess_callback_lua_script =  None;
