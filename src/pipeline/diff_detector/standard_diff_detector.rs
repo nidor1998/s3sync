@@ -36,13 +36,23 @@ impl DiffDetectionStrategy for StandardDiffDetector {
             return Ok(false);
         }
 
+        let Some(target_last_modified) = target_object.last_modified() else {
+            // The target cannot be shown to be up to date, so it is synced.
+            debug!(
+                name = FILTER_NAME,
+                key = source_object.key(),
+                "target object has no last modified time."
+            );
+            return Ok(true);
+        };
+
         // GetObjectOutput doesn't have nanos
-        if target_object.last_modified().unwrap().secs() < source_object.last_modified().secs() {
+        if target_last_modified.secs() < source_object.last_modified().secs() {
             return Ok(true);
         }
 
         let source_last_modified = to_rfc3339_millis(source_object.last_modified());
-        let target_last_modified = to_rfc3339_millis(target_object.last_modified().unwrap());
+        let target_last_modified = to_rfc3339_millis(target_last_modified);
         let key = source_object.key();
 
         let mut event_data = EventData::new(EventType::SYNC_FILTERED);
@@ -151,6 +161,39 @@ mod tests {
         );
         assert!(
             !diff_detector
+                .is_different(&source_object, &head_object_output)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn check_target_without_last_modified_is_different() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--allow-both-local-storage",
+            "./test_data/source/dir1/",
+            "./test_data/target/dir1/",
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+
+        let diff_detector = StandardDiffDetector::boxed_new(config);
+
+        let head_object_output = head_object::builders::HeadObjectOutputBuilder::default()
+            .set_content_length(Some(6))
+            .build();
+        let source_object = S3syncObject::NotVersioning(
+            Object::builder()
+                .key("6byte.dat")
+                .size(6)
+                .last_modified(DateTime::from_secs(1))
+                .e_tag("e_tag")
+                .build(),
+        );
+        assert!(
+            diff_detector
                 .is_different(&source_object, &head_object_output)
                 .await
                 .unwrap()

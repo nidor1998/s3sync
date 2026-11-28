@@ -85,8 +85,10 @@ impl ETagDiffDetector {
         ));
 
         let source_last_modified = to_rfc3339_millis(source_object.last_modified());
-        let target_last_modified =
-            to_rfc3339_millis(head_target_object_output.last_modified().unwrap());
+        let target_last_modified = head_target_object_output
+            .last_modified()
+            .map(to_rfc3339_millis)
+            .unwrap_or_default();
 
         if let Some(sse) = head_target_object_output.server_side_encryption() {
             if sse != &ServerSideEncryption::Aes256 {
@@ -424,10 +426,14 @@ impl ETagDiffDetector {
             )
             .await?;
 
-        let source_last_modified =
-            to_rfc3339_millis(head_source_object_output.last_modified().unwrap());
-        let target_last_modified =
-            to_rfc3339_millis(head_target_object_output.last_modified().unwrap());
+        let source_last_modified = head_source_object_output
+            .last_modified()
+            .map(to_rfc3339_millis)
+            .unwrap_or_default();
+        let target_last_modified = head_target_object_output
+            .last_modified()
+            .map(to_rfc3339_millis)
+            .unwrap_or_default();
 
         if let Some(sse) = head_target_object_output.server_side_encryption() {
             if sse != &ServerSideEncryption::Aes256 {
@@ -677,8 +683,10 @@ impl ETagDiffDetector {
             .await?;
 
         let source_last_modified = to_rfc3339_millis(source_object.last_modified());
-        let target_last_modified =
-            to_rfc3339_millis(head_target_object_output.last_modified().unwrap());
+        let target_last_modified = head_target_object_output
+            .last_modified()
+            .map(to_rfc3339_millis)
+            .unwrap_or_default();
 
         if source_e_tag == target_e_tag {
             if source_object.size() != head_target_object_output.content_length().unwrap() {
