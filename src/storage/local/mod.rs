@@ -150,14 +150,22 @@ impl LocalStorage {
         Box::new(storage)
     }
 
-    async fn check_dir_entry(&self, entry: &DirEntry, warn_as_error: bool) -> Result<bool> {
+    /// `sync_with_delete` is true only when this listing decides what --delete deletes (the
+    /// source listing). It is passed by the caller of list_objects().
+    async fn check_dir_entry(
+        &self,
+        entry: &DirEntry,
+        warn_as_error: bool,
+        sync_with_delete: bool,
+    ) -> Result<bool> {
         if entry.file_type().is_dir() || entry.file_type().is_symlink() {
             return Ok(false);
         }
 
         let regular_file_check_result = fs_util::is_regular_file(&entry.path().to_path_buf()).await;
         if let Err(e) = regular_file_check_result {
-            let path = entry.path().to_str().unwrap();
+            let lossy_path = entry.path().to_string_lossy();
+            let path = lossy_path.as_ref();
 
             // The file has been removed after it was listed, so it is not a listing failure.
             if e.downcast_ref::<io::Error>()
@@ -186,7 +194,7 @@ impl LocalStorage {
 
             warn!(path = path, error = error, source = source, message);
 
-            if warn_as_error || self.config.sync_with_delete {
+            if warn_as_error || sync_with_delete {
                 // Cancel here, not only in the caller: with --delete, the deletion stage must
                 // never start from an incomplete source listing.
                 self.cancellation_token.cancel();
@@ -196,7 +204,8 @@ impl LocalStorage {
             return Ok(false);
         }
         if !regular_file_check_result? {
-            let path = entry.path().to_str().unwrap();
+            let lossy_path = entry.path().to_string_lossy();
+            let path = lossy_path.as_ref();
 
             // Directories and symlinks returned above, so this is a special file such as a FIFO,
             // a socket or a device. It is not synced, so with --delete the object at its key is
@@ -206,7 +215,47 @@ impl LocalStorage {
             return Ok(false);
         }
 
-        Ok(true)
+        self.check_utf8_path(entry.path(), warn_as_error, sync_with_delete)
+            .await
+    }
+
+    /// Returns whether the path is valid UTF-8. A file with a non-UTF-8 name cannot be synced,
+    /// because an S3 key must be UTF-8, so it is reported as a listing warning.
+    ///
+    /// It is fatal with warn-as-error, and with --delete only when listing the source
+    /// (`sync_with_delete`): an incomplete source listing must never drive deletions, whereas
+    /// skipping a target file only means one fewer deletion.
+    async fn check_utf8_path(
+        &self,
+        path: &Path,
+        warn_as_error: bool,
+        sync_with_delete: bool,
+    ) -> Result<bool> {
+        if path.to_str().is_some() {
+            return Ok(true);
+        }
+
+        let path = path.to_string_lossy().to_string();
+
+        let message = "file name is not valid UTF-8. skipping.";
+        let mut event_data = EventData::new(EventType::SYNC_WARNING);
+        event_data.key = Some(path.clone());
+        event_data.message = Some(message.to_string());
+        self.config.event_manager.trigger_event(event_data).await;
+
+        self.send_stats(SyncWarning { key: path.clone() }).await;
+        self.set_warning();
+
+        warn!(path = path, message);
+
+        if warn_as_error || sync_with_delete {
+            // Cancel here, not only in the caller: with --delete, the deletion stage must
+            // never start from an incomplete source listing.
+            self.cancellation_token.cancel();
+            return Err(anyhow!("file name is not valid UTF-8: {}.", path));
+        }
+
+        Ok(false)
     }
 
     async fn exec_rate_limit_objects_per_sec(&self) {
@@ -1041,7 +1090,7 @@ impl LocalStorage {
     #[allow(clippy::too_many_arguments)]
     fn list_objects_with_parallel<'a>(
         &'a self,
-        prefix: &'a str,
+        prefix: &'a Path,
         sender: &'a Sender<S3syncObject>,
         _max_keys: i32,
         current_depth: usize,
@@ -1050,11 +1099,11 @@ impl LocalStorage {
         sync_with_delete: bool,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
         Box::pin(async move {
-            let is_root_prefix = prefix.is_empty();
+            let is_root_prefix = prefix.as_os_str().is_empty();
             let path = if is_root_prefix {
                 self.path.clone()
             } else {
-                prefix.into()
+                prefix.to_path_buf()
             };
 
             // This is special for test emulation.
@@ -1130,7 +1179,7 @@ impl LocalStorage {
                 }
 
                 if !self
-                    .check_dir_entry(entry.as_ref().unwrap(), warn_as_error)
+                    .check_dir_entry(entry.as_ref().unwrap(), warn_as_error, sync_with_delete)
                     .await?
                 {
                     continue;
@@ -1237,7 +1286,7 @@ impl LocalStorage {
                     );
                     storage
                         .list_objects_with_parallel(
-                            &child_dir.path().to_string_lossy(),
+                            child_dir.path(),
                             &sender,
                             _max_keys,
                             current_depth + 1,
@@ -1334,7 +1383,7 @@ impl StorageTrait for LocalStorage {
 
             return self
                 .list_objects_with_parallel(
-                    "",
+                    Path::new(""),
                     sender,
                     _max_keys,
                     1,
@@ -1391,7 +1440,7 @@ impl StorageTrait for LocalStorage {
             }
 
             if !self
-                .check_dir_entry(entry.as_ref().unwrap(), warn_as_error)
+                .check_dir_entry(entry.as_ref().unwrap(), warn_as_error, sync_with_delete)
                 .await?
             {
                 continue;
@@ -4409,8 +4458,8 @@ mod tests {
         permissions.set_mode(0o000);
         fs::set_permissions(&sub_dir, permissions.clone()).unwrap();
 
-        let warning_result = storage.check_dir_entry(&entry, false).await;
-        let error_result = storage.check_dir_entry(&entry, true).await;
+        let warning_result = storage.check_dir_entry(&entry, false, false).await;
+        let error_result = storage.check_dir_entry(&entry, true, false).await;
 
         permissions.set_mode(0o755);
         fs::set_permissions(&sub_dir, permissions).unwrap();
@@ -4467,11 +4516,17 @@ mod tests {
         permissions.set_mode(0o000);
         fs::set_permissions(&sub_dir, permissions.clone()).unwrap();
 
-        let error_result = storage.check_dir_entry(&entry, false).await;
+        // Listing the target: skipping the file only means one fewer deletion.
+        let target_listing_result = storage.check_dir_entry(&entry, false, false).await;
+        let target_listing_cancelled = cancellation_token.is_cancelled();
+        // Listing the source.
+        let error_result = storage.check_dir_entry(&entry, false, true).await;
 
         permissions.set_mode(0o755);
         fs::set_permissions(&sub_dir, permissions).unwrap();
 
+        assert!(!target_listing_result.unwrap());
+        assert!(!target_listing_cancelled);
         assert!(error_result.is_err());
         assert!(has_warning.load(Ordering::SeqCst));
         // The deletion stage must not start from an incomplete source listing.
@@ -4519,8 +4574,8 @@ mod tests {
         // The file is removed after it was listed.
         fs::remove_file(&file_path).unwrap();
 
-        let result = storage.check_dir_entry(&entry, false).await;
-        let warn_as_error_result = storage.check_dir_entry(&entry, true).await;
+        let result = storage.check_dir_entry(&entry, false, false).await;
+        let warn_as_error_result = storage.check_dir_entry(&entry, true, false).await;
 
         assert!(!result.unwrap());
         assert!(!warn_as_error_result.unwrap());
@@ -5981,8 +6036,11 @@ mod tests {
             has_warning.clone(),
         );
 
-        let result =
-            tokio::time::timeout(FIFO_TEST_TIMEOUT, storage.check_dir_entry(&entry, true)).await;
+        let result = tokio::time::timeout(
+            FIFO_TEST_TIMEOUT,
+            storage.check_dir_entry(&entry, true, false),
+        )
+        .await;
         if result.is_err() {
             release_fifo_readers(&fifo_path);
         }
@@ -6091,8 +6149,11 @@ mod tests {
             has_warning.clone(),
         );
 
-        let result =
-            tokio::time::timeout(FIFO_TEST_TIMEOUT, storage.check_dir_entry(&entry, true)).await;
+        let result = tokio::time::timeout(
+            FIFO_TEST_TIMEOUT,
+            storage.check_dir_entry(&entry, true, false),
+        )
+        .await;
         if result.is_err() {
             release_fifo_readers(&fifo_path);
         }
@@ -6219,13 +6280,205 @@ mod tests {
         );
 
         // A regular file that cannot be opened is still reported as an access error.
-        let warning_result = storage.check_dir_entry(&entry, false).await;
-        let error_result = storage.check_dir_entry(&entry, true).await;
+        let warning_result = storage.check_dir_entry(&entry, false, false).await;
+        let error_result = storage.check_dir_entry(&entry, true, false).await;
 
         std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o644)).unwrap();
 
         assert!(!warning_result.unwrap());
         assert!(error_result.is_err());
+        assert!(has_warning.load(Ordering::SeqCst));
+    }
+
+    #[cfg(target_family = "unix")]
+    fn non_utf8_name(prefix: &[u8], suffix: &[u8]) -> std::ffi::OsString {
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut name = prefix.to_vec();
+        name.extend_from_slice(b"\xff\xfe");
+        name.extend_from_slice(suffix);
+        std::ffi::OsString::from_vec(name)
+    }
+
+    // Some file systems (e.g. APFS on macOS) reject non-UTF-8 file names. Returns false if so.
+    #[cfg(target_family = "unix")]
+    fn try_create_non_utf8_entry(path: &Path, is_dir: bool) -> bool {
+        let result = if is_dir {
+            std::fs::create_dir(path)
+        } else {
+            std::fs::write(path, b"data")
+        };
+        if let Err(e) = result {
+            println!("non-UTF-8 file names are not supported on this file system: {e}");
+            return false;
+        }
+        true
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn check_utf8_path_non_utf8_warning() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+        let config = build_parallel_listing_test_config(&target_path, "1");
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let cancellation_token = create_pipeline_cancellation_token();
+        let storage =
+            build_local_storage_struct(&config, cancellation_token.clone(), has_warning.clone());
+
+        let utf8_path = temp_dir.path().join("a.dat");
+        assert!(
+            storage
+                .check_utf8_path(&utf8_path, true, true)
+                .await
+                .unwrap()
+        );
+        assert!(!has_warning.load(Ordering::SeqCst));
+
+        let non_utf8_path = temp_dir.path().join(non_utf8_name(b"", b".dat"));
+        assert!(
+            !storage
+                .check_utf8_path(&non_utf8_path, false, false)
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(Ordering::SeqCst));
+        assert!(!cancellation_token.is_cancelled());
+
+        assert!(
+            storage
+                .check_utf8_path(&non_utf8_path, true, false)
+                .await
+                .is_err()
+        );
+        assert!(cancellation_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn check_utf8_path_non_utf8_sync_with_delete_is_fatal_only_for_source_listing() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+        let args = vec![
+            "s3sync",
+            "--source-access-key",
+            "dummy_access_key",
+            "--source-secret-access-key",
+            "dummy_secret_access_key",
+            "--delete",
+            "s3://dummy-bucket",
+            target_path.as_str(),
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let cancellation_token = create_pipeline_cancellation_token();
+        let storage =
+            build_local_storage_struct(&config, cancellation_token.clone(), has_warning.clone());
+
+        let non_utf8_path = temp_dir.path().join(non_utf8_name(b"", b".dat"));
+
+        // Listing the target: skipping the file only means one fewer deletion.
+        assert!(
+            !storage
+                .check_utf8_path(&non_utf8_path, false, false)
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(Ordering::SeqCst));
+        assert!(!cancellation_token.is_cancelled());
+
+        // Listing the source: --delete must not run from an incomplete source listing.
+        assert!(
+            storage
+                .check_utf8_path(&non_utf8_path, false, true)
+                .await
+                .is_err()
+        );
+        assert!(cancellation_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn list_storage_non_utf8_file_name_is_skipped_with_warning() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        if !try_create_non_utf8_entry(&temp_dir.path().join(non_utf8_name(b"", b".dat")), false) {
+            return;
+        }
+        std::fs::write(temp_dir.path().join("a.dat"), b"data").unwrap();
+        let sub_dir = temp_dir.path().join("sub");
+        std::fs::create_dir(&sub_dir).unwrap();
+        std::fs::write(sub_dir.join(non_utf8_name(b"", b".dat")), b"data").unwrap();
+
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+        for max_parallel_listings in ["1", "16"] {
+            let config = build_parallel_listing_test_config(&target_path, max_parallel_listings);
+            let has_warning = Arc::new(AtomicBool::new(false));
+            let storage = build_local_storage_struct(
+                &config,
+                create_pipeline_cancellation_token(),
+                has_warning.clone(),
+            );
+
+            let (sender, receiver) = async_channel::bounded::<S3syncObject>(1000);
+            let result = storage.list_objects(&sender, 1000, false, false).await;
+
+            assert!(result.is_ok());
+            assert_eq!(receiver.len(), 1);
+            assert_eq!(receiver.recv().await.unwrap().key(), "a.dat");
+            assert!(has_warning.load(Ordering::SeqCst));
+
+            let (sender, _receiver) = async_channel::bounded::<S3syncObject>(1000);
+            let storage = build_local_storage_struct(
+                &config,
+                create_pipeline_cancellation_token(),
+                Arc::new(AtomicBool::new(false)),
+            );
+            assert!(
+                storage
+                    .list_objects(&sender, 1000, true, false)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn list_storage_parallel_non_utf8_dir_name_is_not_dropped_silently() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let non_utf8_dir = temp_dir.path().join(non_utf8_name(b"dir", b""));
+        if !try_create_non_utf8_entry(&non_utf8_dir, true) {
+            return;
+        }
+        std::fs::write(non_utf8_dir.join("a.dat"), b"data").unwrap();
+
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+        let config = build_parallel_listing_test_config(&target_path, "16");
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let storage = build_local_storage_struct(
+            &config,
+            create_pipeline_cancellation_token(),
+            has_warning.clone(),
+        );
+
+        let (sender, receiver) = async_channel::bounded::<S3syncObject>(1000);
+        let result = storage.list_objects(&sender, 1000, false, false).await;
+
+        // The file in the directory cannot be synced, but it must be reported, not dropped.
+        assert!(result.is_ok());
+        assert_eq!(receiver.len(), 0);
         assert!(has_warning.load(Ordering::SeqCst));
     }
 
