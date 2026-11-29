@@ -10,7 +10,89 @@ use tokio::time::Instant;
 use tracing::debug;
 
 const UNKNOWN_E_TAG_VALUE: &str = "UNKNOWN";
-const WHOLE_FILE_HASH_BUFFER_SIZE: usize = 8 * 1024 * 1024;
+pub(crate) const HASH_BUFFER_SIZE: usize = 8 * 1024 * 1024;
+
+/// The result of reading one part of a file to be hashed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReadPartResult {
+    Completed,
+    /// The file ended before the end of the part.
+    UnexpectedEof,
+    Cancelled,
+}
+
+/// Returns a buffer to hash parts of up to `max_part_size` bytes with `read_part()`.
+///
+/// A part (or a whole object, e.g. with a full object checksum) can be many gigabytes, so it is
+/// never read into memory at once: the buffer holds at most `HASH_BUFFER_SIZE` bytes.
+pub(crate) fn part_read_buffer(max_part_size: u64) -> Vec<u8> {
+    vec![0u8; max_part_size.clamp(1, HASH_BUFFER_SIZE as u64) as usize]
+}
+
+pub(crate) fn max_part_size(object_parts: &[i64]) -> u64 {
+    object_parts
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or_default()
+        .max(0) as u64
+}
+
+/// Reads exactly `part_size` bytes from `file`, and passes them to `consume` piece by piece.
+pub(crate) async fn read_part<F>(
+    file: &mut File,
+    part_size: u64,
+    buffer: &mut [u8],
+    cancellation_token: &PipelineCancellationToken,
+    mut consume: F,
+) -> std::io::Result<ReadPartResult>
+where
+    F: FnMut(&[u8]),
+{
+    let mut remaining_bytes = part_size;
+    while 0 < remaining_bytes {
+        let read_size = remaining_bytes.min(buffer.len() as u64) as usize;
+        if let Err(e) = file.read_exact(&mut buffer[..read_size]).await {
+            return if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                Ok(ReadPartResult::UnexpectedEof)
+            } else {
+                Err(e)
+            };
+        }
+        consume(&buffer[..read_size]);
+        remaining_bytes -= read_size as u64;
+
+        if cancellation_token.is_cancelled() {
+            return Ok(ReadPartResult::Cancelled);
+        }
+    }
+
+    if cancellation_token.is_cancelled() {
+        return Ok(ReadPartResult::Cancelled);
+    }
+
+    Ok(ReadPartResult::Completed)
+}
+
+/// Like `read_part()`, but a file that ends before the end of the part is an error.
+pub(crate) async fn read_part_strictly<F>(
+    file: &mut File,
+    part_size: u64,
+    buffer: &mut [u8],
+    cancellation_token: &PipelineCancellationToken,
+    consume: F,
+) -> Result<()>
+where
+    F: FnMut(&[u8]),
+{
+    match read_part(file, part_size, buffer, cancellation_token, consume).await? {
+        ReadPartResult::Completed => Ok(()),
+        ReadPartResult::UnexpectedEof => {
+            Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into())
+        }
+        ReadPartResult::Cancelled => Err(anyhow!(S3syncError::Cancelled)),
+    }
+}
 
 pub fn verify_e_tag(
     verify_multipart_upload: bool,
@@ -87,12 +169,20 @@ pub async fn generate_e_tag_hash_from_path(
 
     let mut remaining_bytes = file.metadata().await?.len();
 
-    if remaining_bytes < multipart_threshold as u64 {
-        let mut buffer = Vec::<u8>::with_capacity(multipart_threshold);
-        buffer.resize_with(remaining_bytes as usize, Default::default);
-        file.read_exact(buffer.as_mut_slice()).await?;
+    let mut buffer = part_read_buffer(remaining_bytes);
 
-        let final_etag = Ok(generate_e_tag_hash(md5::compute(&buffer).as_slice(), 0));
+    if remaining_bytes < multipart_threshold as u64 {
+        let mut md5_context = md5::Context::new();
+        read_part_strictly(
+            &mut file,
+            remaining_bytes,
+            &mut buffer,
+            &cancellation_token,
+            |data| md5_context.consume(data),
+        )
+        .await?;
+
+        let final_etag = Ok(generate_e_tag_hash(md5_context.finalize().as_slice(), 0));
         debug!(
             path = path.to_str().unwrap(),
             duration_ms = etag_generate_start_time.elapsed().as_millis(),
@@ -110,22 +200,19 @@ pub async fn generate_e_tag_hash_from_path(
             multipart_chunksize
         };
 
-        let mut buffer = Vec::<u8>::with_capacity(multipart_chunksize);
-        buffer.resize_with(real_chunksize, Default::default);
-        file.read_exact(buffer.as_mut_slice()).await?;
+        let mut md5_context = md5::Context::new();
+        read_part_strictly(
+            &mut file,
+            real_chunksize as u64,
+            &mut buffer,
+            &cancellation_token,
+            |data| md5_context.consume(data),
+        )
+        .await?;
 
-        let mut md5_digest = md5::compute(&buffer).as_slice().to_vec();
-        concatnated_md5_hash.append(&mut md5_digest);
+        concatnated_md5_hash.extend_from_slice(md5_context.finalize().as_slice());
         remaining_bytes -= real_chunksize as u64;
         parts_count += 1;
-
-        if cancellation_token.is_cancelled() {
-            debug!(
-                path = path.to_str(),
-                "generate_e_tag_hash_from_path() cancelled"
-            );
-            return Err(anyhow!(S3syncError::Cancelled));
-        }
     }
 
     let hash = Ok(generate_e_tag_hash(&concatnated_md5_hash, parts_count));
@@ -158,37 +245,38 @@ pub async fn generate_e_tag_hash_from_path_with_auto_chunksize(
     let file_size = file.metadata().await?.len();
 
     let mut parts_count = 0;
-    let mut read_bytes: usize = 0;
+    let mut read_bytes: u64 = 0;
     let mut concatnated_md5_hash = Vec::new();
+    let mut buffer = part_read_buffer(max_part_size(&object_parts));
     for chunksize in object_parts {
-        let mut buffer = Vec::<u8>::with_capacity(chunksize as usize);
-        buffer.resize_with(chunksize as usize, Default::default);
-        let read_result = file.read_exact(buffer.as_mut_slice()).await;
-        if read_result.is_err() {
-            if let Err(e) = read_result {
-                if e.kind() != std::io::ErrorKind::UnexpectedEof {
-                    return Err(anyhow!("Failed to read: {:?}", e));
-                } else {
-                    return Ok(UNKNOWN_E_TAG_VALUE.to_string());
-                }
+        let mut md5_context = md5::Context::new();
+        let read_result = read_part(
+            &mut file,
+            chunksize as u64,
+            &mut buffer,
+            &cancellation_token,
+            |data| md5_context.consume(data),
+        )
+        .await;
+        match read_result {
+            Err(e) => return Err(anyhow!("Failed to read: {:?}", e)),
+            Ok(ReadPartResult::UnexpectedEof) => return Ok(UNKNOWN_E_TAG_VALUE.to_string()),
+            Ok(ReadPartResult::Cancelled) => {
+                debug!(
+                    path = path.to_str().unwrap(),
+                    "generate_e_tag_hash_from_path_with_auto_chunksize() cancelled."
+                );
+                return Err(anyhow!(S3syncError::Cancelled));
             }
+            Ok(ReadPartResult::Completed) => {}
         }
-        read_bytes += read_result?;
+        read_bytes += chunksize as u64;
 
-        let mut md5_digest = md5::compute(&buffer).as_slice().to_vec();
-        concatnated_md5_hash.append(&mut md5_digest);
+        concatnated_md5_hash.extend_from_slice(md5_context.finalize().as_slice());
         parts_count += 1;
-
-        if cancellation_token.is_cancelled() {
-            debug!(
-                path = path.to_str().unwrap(),
-                "generate_e_tag_hash_from_path_with_auto_chunksize() cancelled."
-            );
-            return Err(anyhow!(S3syncError::Cancelled));
-        }
     }
 
-    if read_bytes != file_size as usize {
+    if read_bytes != file_size {
         return Ok(UNKNOWN_E_TAG_VALUE.to_string());
     }
 
@@ -217,7 +305,7 @@ async fn generate_whole_file_e_tag_hash_from_path(
     let etag_generate_start_time = Instant::now();
 
     let mut file = File::open(path).await?;
-    let mut buffer = vec![0u8; WHOLE_FILE_HASH_BUFFER_SIZE];
+    let mut buffer = vec![0u8; HASH_BUFFER_SIZE];
     let mut md5_context = md5::Context::new();
     loop {
         let read_size = file.read(buffer.as_mut_slice()).await?;
@@ -312,6 +400,114 @@ mod tests {
     pub const LARGE_FILE_S3_CHUNK_5MB_ETAG: &str = "\"264bd8c2d8d9f3350ef680af6ddc51f2-10\"";
     pub const LARGE_FILE_MD5_DIGEST: &str = "\"25e317773f308e446cc84c503a6d1f85\"";
     pub const LARGE_FILE_S3_AUTO_CHUNKSIZE_ETAG: &str = "\"e84d1a5ef1f6afdb0d2c3072adf5fba5-4\"";
+
+    #[test]
+    fn part_read_buffer_is_bounded() {
+        init_dummy_tracing_subscriber();
+
+        assert_eq!(part_read_buffer(0).len(), 1);
+        assert_eq!(part_read_buffer(5).len(), 5);
+        assert_eq!(
+            part_read_buffer(HASH_BUFFER_SIZE as u64).len(),
+            HASH_BUFFER_SIZE
+        );
+        // A part far larger than the memory is hashed through the same small buffer.
+        assert_eq!(
+            part_read_buffer(5 * 1024 * 1024 * 1024 * 1024).len(),
+            HASH_BUFFER_SIZE
+        );
+
+        assert_eq!(max_part_size(&[]), 0);
+        assert_eq!(max_part_size(&[3, 7, 5]), 7);
+        assert_eq!(max_part_size(&[-1]), 0);
+    }
+
+    #[tokio::test]
+    async fn read_part_consumes_the_part_piece_by_piece() {
+        init_dummy_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("data");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let mut file = File::open(&path).await.unwrap();
+        let cancellation_token = create_pipeline_cancellation_token();
+        let mut buffer = vec![0u8; 3];
+
+        let mut pieces: Vec<Vec<u8>> = Vec::new();
+        let result = read_part(&mut file, 7, &mut buffer, &cancellation_token, |data| {
+            pieces.push(data.to_vec())
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, ReadPartResult::Completed);
+        assert_eq!(
+            pieces,
+            vec![b"012".to_vec(), b"345".to_vec(), b"6".to_vec()]
+        );
+
+        // The next part starts where the previous one ended, and the file ends within it.
+        let mut consumed = Vec::new();
+        let result = read_part(&mut file, 4, &mut buffer, &cancellation_token, |data| {
+            consumed.extend_from_slice(data)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, ReadPartResult::UnexpectedEof);
+        assert_eq!(consumed, b"789".to_vec());
+    }
+
+    #[tokio::test]
+    async fn read_part_stops_when_cancelled() {
+        init_dummy_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("data");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let cancellation_token = create_pipeline_cancellation_token();
+        cancellation_token.cancel();
+        let mut buffer = vec![0u8; 3];
+
+        let mut file = File::open(&path).await.unwrap();
+        let mut consumed = Vec::new();
+        let result = read_part(&mut file, 10, &mut buffer, &cancellation_token, |data| {
+            consumed.extend_from_slice(data)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, ReadPartResult::Cancelled);
+        assert_eq!(consumed, b"012".to_vec());
+
+        // An empty part is cancelled as well.
+        let result = read_part(&mut file, 0, &mut buffer, &cancellation_token, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(result, ReadPartResult::Cancelled);
+
+        let mut file = File::open(&path).await.unwrap();
+        let result =
+            read_part_strictly(&mut file, 10, &mut buffer, &cancellation_token, |_| {}).await;
+        assert!(result.unwrap_err().downcast_ref::<S3syncError>().is_some());
+    }
+
+    #[tokio::test]
+    async fn read_part_strictly_fails_when_the_file_is_too_short() {
+        init_dummy_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("data");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let mut file = File::open(&path).await.unwrap();
+        let cancellation_token = create_pipeline_cancellation_token();
+        let mut buffer = vec![0u8; 3];
+
+        let result =
+            read_part_strictly(&mut file, 11, &mut buffer, &cancellation_token, |_| {}).await;
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
 
     #[test]
     fn is_verification_supported_sse_test() {
