@@ -106,12 +106,13 @@ impl ObjectFilterBase<'_> {
 
                             {
                                 let locked_target_key_map = target_key_map.lock().unwrap();
+                                let key_map_key = self.base.config.key_map_key(object.key());
                                 let mut result = locked_target_key_map.get(
-                                    &ObjectKey::KeySHA1Digest(sha1_digest_from_key(object.key())),
+                                    &ObjectKey::KeySHA1Digest(sha1_digest_from_key(&key_map_key)),
                                 );
                                 if result.is_none() {
                                     result = locked_target_key_map
-                                        .get(&ObjectKey::KeyString(object.key().to_string()));
+                                        .get(&ObjectKey::KeyString(key_map_key.to_string()));
                                 }
                                 if let Some(entry) = result {
                                     event_data.target_etag = normalize_e_tag(&entry.e_tag.clone());

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::FileTimes;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -344,6 +345,26 @@ pub fn remove_root_slash(key: &str) -> String {
     re.replace(key, "").to_string()
 }
 
+/// Returns the key under which the local storage lists the file that `key` is stored in.
+///
+/// Leading slashes are removed when the file is written (see `key_to_file_path()`), and the file
+/// system ignores repeated slashes, so the keys "/dir//file" and "dir/file" are the same file.
+pub fn key_listed_by_local_storage(key: &str) -> Cow<'_, str> {
+    if !key.starts_with('/') && !key.contains("//") {
+        return Cow::Borrowed(key);
+    }
+
+    let mut listed_key = String::with_capacity(key.len());
+    for c in key.trim_start_matches('/').chars() {
+        if c == '/' && listed_key.ends_with('/') {
+            continue;
+        }
+        listed_key.push(c);
+    }
+
+    Cow::Owned(listed_key)
+}
+
 pub fn key_to_file_path(path: PathBuf, key: &str) -> PathBuf {
     let file = convert_os_specific_directory_char(&remove_root_slash(key));
     let lossy_path = path.to_string_lossy();
@@ -388,6 +409,29 @@ mod tests {
     use tracing_subscriber::EnvFilter;
 
     const TEST_DATA_SIZE: u64 = 5;
+
+    #[test]
+    fn key_listed_by_local_storage_test() {
+        init_dummy_tracing_subscriber();
+
+        assert_eq!(key_listed_by_local_storage("file"), "file");
+        assert_eq!(key_listed_by_local_storage("dir/file"), "dir/file");
+        assert_eq!(key_listed_by_local_storage("/file"), "file");
+        assert_eq!(key_listed_by_local_storage("///dir/file"), "dir/file");
+        assert_eq!(
+            key_listed_by_local_storage("dir//sub///file"),
+            "dir/sub/file"
+        );
+        assert_eq!(key_listed_by_local_storage("//dir//file"), "dir/file");
+        assert_eq!(key_listed_by_local_storage("dir/"), "dir/");
+        assert_eq!(key_listed_by_local_storage("/"), "");
+        assert_eq!(key_listed_by_local_storage(""), "");
+
+        assert!(matches!(
+            key_listed_by_local_storage("dir/file"),
+            Cow::Borrowed(_)
+        ));
+    }
 
     #[test]
     fn check_directory_traversal_test() {

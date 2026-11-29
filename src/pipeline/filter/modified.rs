@@ -2,12 +2,14 @@ use crate::types::datetime::to_rfc3339_millis;
 use anyhow::Result;
 use async_trait::async_trait;
 use aws_sdk_s3::primitives::DateTime;
+use std::borrow::Cow;
 use tracing::debug;
 
 use crate::config::FilterConfig;
 use crate::pipeline::filter::{ObjectFilter, ObjectFilterBase};
 use crate::pipeline::stage::Stage;
 use crate::storage::e_tag_verify::normalize_e_tag;
+use crate::storage::local::fs_util;
 use crate::types::{ObjectKey, ObjectKeyMap, S3syncObject, sha1_digest_from_key};
 
 pub struct TargetModifiedFilter<'a> {
@@ -31,28 +33,58 @@ impl TargetModifiedFilter<'_> {
 #[async_trait]
 impl ObjectFilter for TargetModifiedFilter<'_> {
     async fn filter(&self) -> Result<()> {
-        if self.base.base.config.filter_config.check_size {
-            self.base.filter(is_modified_from_size).await
-        } else if self.base.base.config.filter_config.check_etag
-            && !self.base.base.config.transfer_config.auto_chunksize
-        {
-            self.base.filter(is_modified_from_e_tag).await
-        } else if self
-            .base
-            .base
-            .config
-            .filter_config
-            .check_checksum_algorithm
-            .is_some()
-            || (self.base.base.config.filter_config.check_etag
-                && self.base.base.config.transfer_config.auto_chunksize)
+        let config = &self.base.base.config;
+        let filter_fn: ModifiedFilterFn = if config.filter_config.check_size {
+            is_modified_from_size
+        } else if config.filter_config.check_etag && !config.transfer_config.auto_chunksize {
+            is_modified_from_e_tag
+        } else if config.filter_config.check_checksum_algorithm.is_some()
+            || (config.filter_config.check_etag && config.transfer_config.auto_chunksize)
         {
             // check etag will be done within the head object checker
-            self.base.filter(always_modified).await
+            always_modified
         } else {
-            self.base.filter(is_modified_from_timestamp).await
-        }
+            is_modified_from_timestamp
+        };
+
+        let target_is_local = config.is_target_local();
+        self.base
+            .filter(move |object, filter_config, target_key_map| {
+                is_modified_with_key_map_key(
+                    filter_fn,
+                    target_is_local,
+                    object,
+                    filter_config,
+                    target_key_map,
+                )
+            })
+            .await
     }
+}
+
+type ModifiedFilterFn = fn(&S3syncObject, &FilterConfig, &ObjectKeyMap) -> bool;
+
+// A local target lists a file under a normalized key (see `Config::key_map_key()`), so the
+// source object is looked up in the target key map with that key.
+fn is_modified_with_key_map_key(
+    filter_fn: ModifiedFilterFn,
+    target_is_local: bool,
+    object: &S3syncObject,
+    filter_config: &FilterConfig,
+    target_key_map: &ObjectKeyMap,
+) -> bool {
+    if target_is_local && let Cow::Owned(key) = fs_util::key_listed_by_local_storage(object.key()) {
+        let mut object = object.clone();
+        match &mut object {
+            S3syncObject::NotVersioning(object) => object.key = Some(key),
+            S3syncObject::Versioning(object) => object.key = Some(key),
+            S3syncObject::DeleteMarker(marker) => marker.key = Some(key),
+            S3syncObject::PackedVersions(packed) => packed.key = key,
+        }
+        return filter_fn(&object, filter_config, target_key_map);
+    }
+
+    filter_fn(object, filter_config, target_key_map)
 }
 
 fn is_modified_from_timestamp(

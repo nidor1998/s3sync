@@ -1,5 +1,5 @@
 use anyhow::Result;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 
 use crate::types::{ObjectEntry, ObjectKey, ObjectKeyMap, S3syncObject, sha1_digest_from_key};
 
@@ -35,7 +35,14 @@ impl KeyAggregator {
                 result = self.base.receiver.as_ref().unwrap().recv() => {
                     match result {
                         Ok(object) => {
-                            insert_key(&object, key_map, sha1_digest_required);
+                            insert_key_map_key(
+                                &self.base.config.key_map_key(object.key()),
+                                &object,
+                                key_map,
+                                sha1_digest_required,
+                                // More than one S3 key can be stored in the same local file.
+                                self.base.config.is_target_local(),
+                            );
                             if self.base.send(object).await? == SendResult::Closed {
                                 return Ok(());
                             }
@@ -55,24 +62,42 @@ impl KeyAggregator {
     }
 }
 
+#[cfg(test)]
 fn insert_key(object: &S3syncObject, key_map: &ObjectKeyMap, sha1_digest_required: bool) {
+    insert_key_map_key(object.key(), object, key_map, sha1_digest_required, false);
+}
+
+fn insert_key_map_key(
+    key_map_key: &str,
+    object: &S3syncObject,
+    key_map: &ObjectKeyMap,
+    sha1_digest_required: bool,
+    duplicate_allowed: bool,
+) {
     let object_key = if sha1_digest_required {
-        ObjectKey::KeySHA1Digest(sha1_digest_from_key(object.key()))
+        ObjectKey::KeySHA1Digest(sha1_digest_from_key(key_map_key))
     } else {
-        ObjectKey::KeyString(object.key().to_string())
+        ObjectKey::KeyString(key_map_key.to_string())
     };
 
-    let previous_value = key_map
-        .lock()
-        .unwrap()
-        .insert(object_key, build_object_key_entry(object));
+    let mut key_map = key_map.lock().unwrap();
+    if key_map.contains_key(&object_key) {
+        if !duplicate_allowed {
+            panic!(
+                "{}",
+                format!("key already exists in the key map: {}", object.key())
+            );
+        }
 
-    if previous_value.is_some() {
-        panic!(
-            "{}",
-            format!("key already exists in the key map: {}", object.key())
+        warn!(
+            key = object.key(),
+            local_key = key_map_key,
+            "another object is stored in the same local file."
         );
+        return;
     }
+
+    key_map.insert(object_key, build_object_key_entry(object));
 }
 
 fn build_object_key_entry(object: &S3syncObject) -> ObjectEntry {

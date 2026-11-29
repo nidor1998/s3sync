@@ -1,6 +1,7 @@
 use crate::callback::event_manager::EventManager;
 use crate::callback::filter_manager::FilterManager;
 use crate::callback::preprocess_manager::PreprocessManager;
+use crate::storage::local::fs_util;
 use crate::types::{ClientConfigLocation, S3Credentials, SseCustomerKey, SseKmsKeyId, StoragePath};
 use aws_sdk_s3::types::{
     ChecksumAlgorithm, ChecksumMode, ObjectCannedAcl, RequestPayer, ServerSideEncryption,
@@ -8,6 +9,7 @@ use aws_sdk_s3::types::{
 };
 use aws_smithy_types::checksum_config::RequestChecksumCalculation;
 use fancy_regex::Regex;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 use time::OffsetDateTime;
@@ -113,6 +115,23 @@ pub struct Config {
 impl Config {
     pub fn is_sha1_digest_listing_required(&self) -> bool {
         is_sha1_digest_listing_required(self.sync_with_delete)
+    }
+
+    /// Returns the key that identifies an object in the source and target key maps.
+    ///
+    /// A local target lists a file under a normalized key, e.g. the S3 key "/dir//file" is
+    /// stored in, and listed as, "dir/file". Source keys must be normalized in the same way, or
+    /// the file is not recognized as the synced object (and is deleted with `--delete`).
+    pub fn key_map_key<'a>(&self, key: &'a str) -> Cow<'a, str> {
+        if self.is_target_local() {
+            fs_util::key_listed_by_local_storage(key)
+        } else {
+            Cow::Borrowed(key)
+        }
+    }
+
+    pub(crate) fn is_target_local(&self) -> bool {
+        matches!(self.target, StoragePath::Local(_))
     }
 }
 
