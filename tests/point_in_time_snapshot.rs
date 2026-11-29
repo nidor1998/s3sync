@@ -752,4 +752,130 @@ mod tests {
         helper.delete_bucket_with_cascade(&bucket1).await;
         helper.delete_bucket_with_cascade(&bucket2).await;
     }
+
+    // The filters must see the version that existed at the point in time, not every listed
+    // version. Here the version at the point in time is smaller than --filter-larger-size, so
+    // the key must be skipped instead of falling back to the older, larger version.
+    #[tokio::test]
+    async fn s3_to_local_point_in_time_filters_resolved_version_by_size() {
+        TestHelper::init_dummy_tracing_subscriber();
+
+        let helper = TestHelper::new().await;
+        let bucket = TestHelper::generate_bucket_name();
+        let download_dir = format!("./playground/download_{}/", Uuid::new_v4());
+
+        {
+            helper.create_bucket(&bucket, REGION).await;
+            helper.enable_bucket_versioning(&bucket).await;
+        }
+
+        // "data": 100 bytes first, then 10 bytes. "control": 100 bytes.
+        helper.put_sized_object(&bucket, "data", 100).await;
+        helper.put_sized_object(&bucket, "control", 100).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        helper.put_sized_object(&bucket, "data", 10).await;
+
+        let point_in_time = (OffsetDateTime::now_utc() + time::Duration::seconds(2)).to_rfc3339();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        {
+            let source_bucket_url = format!("s3://{}", bucket);
+
+            let args = vec![
+                "s3sync",
+                "--source-profile",
+                "s3sync-e2e-test",
+                "--point-in-time",
+                &point_in_time,
+                "--filter-larger-size",
+                "50",
+                &source_bucket_url,
+                &download_dir,
+            ];
+            let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+            let cancellation_token = create_pipeline_cancellation_token();
+            let mut pipeline = Pipeline::new(config.clone(), cancellation_token).await;
+
+            pipeline.run().await;
+            assert!(!pipeline.has_error());
+
+            let stats = TestHelper::get_stats_count(pipeline.get_stats_receiver());
+            assert_eq!(stats.sync_complete, 1);
+            assert_eq!(stats.sync_warning, 0);
+            assert_eq!(stats.sync_skip, 1);
+        }
+
+        let files = TestHelper::list_all_files(&download_dir);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_name(), "control");
+        assert_eq!(files[0].metadata().unwrap().len(), 100);
+
+        TestHelper::delete_all_files(&download_dir);
+        helper.delete_bucket_with_cascade(&bucket).await;
+    }
+
+    // A key whose version at the point in time is a delete marker must not be synced, even
+    // when a filter would drop the delete marker itself. Here --filter-mtime-before excludes
+    // the delete marker but not the older version, which must not be resurrected.
+    #[tokio::test]
+    async fn s3_to_local_point_in_time_filter_does_not_resurrect_deleted_object() {
+        TestHelper::init_dummy_tracing_subscriber();
+
+        let helper = TestHelper::new().await;
+        let bucket = TestHelper::generate_bucket_name();
+        let download_dir = format!("./playground/download_{}/", Uuid::new_v4());
+
+        {
+            helper.create_bucket(&bucket, REGION).await;
+            helper.enable_bucket_versioning(&bucket).await;
+        }
+
+        helper.put_sized_object(&bucket, "data", 100).await;
+        helper.put_sized_object(&bucket, "control", 100).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        let mtime_before = OffsetDateTime::now_utc().to_rfc3339();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        // Creates a delete marker newer than --filter-mtime-before.
+        helper.delete_object(&bucket, "data", None).await;
+
+        let point_in_time = (OffsetDateTime::now_utc() + time::Duration::seconds(2)).to_rfc3339();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        {
+            let source_bucket_url = format!("s3://{}", bucket);
+
+            let args = vec![
+                "s3sync",
+                "--source-profile",
+                "s3sync-e2e-test",
+                "--point-in-time",
+                &point_in_time,
+                "--filter-mtime-before",
+                &mtime_before,
+                &source_bucket_url,
+                &download_dir,
+            ];
+            let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+            let cancellation_token = create_pipeline_cancellation_token();
+            let mut pipeline = Pipeline::new(config.clone(), cancellation_token).await;
+
+            pipeline.run().await;
+            assert!(!pipeline.has_error());
+
+            // A key deleted at the point in time is dropped by the resolver without a
+            // SyncSkip, so sync_skip is not asserted here.
+            let stats = TestHelper::get_stats_count(pipeline.get_stats_receiver());
+            assert_eq!(stats.sync_complete, 1);
+            assert_eq!(stats.sync_warning, 0);
+        }
+
+        let files = TestHelper::list_all_files(&download_dir);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_name(), "control");
+
+        TestHelper::delete_all_files(&download_dir);
+        helper.delete_bucket_with_cascade(&bucket).await;
+    }
 }

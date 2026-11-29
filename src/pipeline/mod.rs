@@ -10,7 +10,7 @@ use crate::pipeline::filter::{ExcludeRegexFilter, IncludeRegexFilter, ObjectFilt
 use crate::pipeline::key_aggregator::KeyAggregator;
 use crate::pipeline::lister::ObjectLister;
 use crate::pipeline::packer::ObjectVersionsPacker;
-use crate::pipeline::packer_point_in_time::ObjectPointInTimePacker;
+use crate::pipeline::point_in_time_resolver::ObjectPointInTimeResolver;
 use crate::pipeline::stage::Stage;
 use crate::pipeline::syncer::ObjectSyncer;
 use crate::pipeline::terminator::Terminator;
@@ -33,7 +33,7 @@ mod head_object_checker;
 mod key_aggregator;
 mod lister;
 mod packer;
-mod packer_point_in_time;
+mod point_in_time_resolver;
 mod stage;
 mod storage_factory;
 mod syncer;
@@ -688,12 +688,12 @@ impl Pipeline {
     ) -> Receiver<S3syncObject> {
         let (stage, new_receiver) =
             self.create_spsc_stage(Some(target_objects), self.has_warning.clone());
-        let packer = ObjectPointInTimePacker::new(stage);
+        let resolver = ObjectPointInTimeResolver::new(stage);
         let has_error = self.has_error.clone();
         let error_list = self.errors.clone();
         let cancellation_token = self.cancellation_token.clone();
         self.spawn_stage_task(async move {
-            let join_result = tokio::spawn(async move { packer.pack().await }).await;
+            let join_result = tokio::spawn(async move { resolver.resolve().await }).await;
             if join_result.is_err() || join_result.as_ref().unwrap().is_err() {
                 cancellation_token.cancel();
 
@@ -708,7 +708,7 @@ impl Pipeline {
                     has_error,
                     error_list,
                     e,
-                    "object point-in-time packer failed.",
+                    "object point-in-time resolver failed.",
                 );
             }
         });
