@@ -202,7 +202,32 @@ impl ChecksumDiffDetector {
             return Ok(false);
         }
 
-        if source_checksum == target_checksum {
+        // Different sizes always mean different content, even if the checksums match.
+        let size_differs = head_source_object_output.content_length().unwrap()
+            != head_target_object_output.content_length().unwrap();
+        if source_checksum == target_checksum && size_differs {
+            warn!(
+                name = FILTER_NAME,
+                checksum_algorithm = checksum_algorithm,
+                source_checksum = source_checksum.clone().unwrap_or_default(),
+                target_checksum = target_checksum.clone(),
+                source_last_modified = source_last_modified,
+                target_last_modified = target_last_modified,
+                source_size = head_source_object_output.content_length().unwrap(),
+                target_size = head_target_object_output.content_length().unwrap(),
+                key = key,
+                source_version_id = source_version_id.clone().unwrap_or_default(),
+                target_version_id = head_target_object_output.version_id().unwrap_or_default(),
+                "Checksums are same but sizes are different."
+            );
+
+            self.target
+                .send_stats(SyncWarning { key: key.clone() })
+                .await;
+            self.target.set_warning();
+        }
+
+        if source_checksum == target_checksum && !size_differs {
             let mut event_data = EventData::new(EventType::SYNC_FILTERED);
             event_data.key = Some(key.to_string());
             // skipcq: RS-W1070
@@ -261,28 +286,6 @@ impl ChecksumDiffDetector {
                     .lock()
                     .unwrap()
                     .increment_checksum_matches();
-            }
-
-            if head_source_object_output.content_length().unwrap()
-                != head_target_object_output.content_length().unwrap()
-            {
-                warn!(
-                    name = FILTER_NAME,
-                    checksum_algorithm = checksum_algorithm,
-                    source_checksum = source_checksum.unwrap_or_default(),
-                    target_checksum = target_checksum,
-                    source_last_modified = source_last_modified,
-                    target_last_modified = target_last_modified,
-                    source_size = head_source_object_output.content_length().unwrap(),
-                    target_size = head_target_object_output.content_length().unwrap(),
-                    key = key,
-                    source_version_id = source_version_id.clone().unwrap_or_default(),
-                    target_version_id = head_target_object_output.version_id().unwrap_or_default(),
-                    "Checksums are same but sizes are different."
-                );
-
-                self.target.send_stats(SyncWarning { key }).await;
-                self.target.set_warning();
             }
 
             return Ok(false);
@@ -492,31 +495,33 @@ impl ChecksumDiffDetector {
             .await?
         };
 
-        if source_checksum == target_checksum.as_ref().unwrap().as_str() {
-            if head_source_object_output.content_length().unwrap()
-                != head_target_object_output.content_length().unwrap()
-            {
-                self.target
-                    .send_stats(SyncWarning {
-                        key: key.to_string(),
-                    })
-                    .await;
-                self.target.set_warning();
+        // Different sizes always mean different content, even if the checksums match.
+        let size_differs = head_source_object_output.content_length().unwrap()
+            != head_target_object_output.content_length().unwrap();
+        let checksums_match = source_checksum == target_checksum.as_ref().unwrap().as_str();
+        if checksums_match && size_differs {
+            self.target
+                .send_stats(SyncWarning {
+                    key: key.to_string(),
+                })
+                .await;
+            self.target.set_warning();
 
-                warn!(
-                    name = FILTER_NAME,
-                    checksum_algorithm = checksum_algorithm.as_ref().unwrap().to_string(),
-                    source_checksum = source_checksum,
-                    target_checksum = target_checksum.clone().unwrap_or_default(),
-                    source_last_modified = source_last_modified,
-                    target_last_modified = target_last_modified,
-                    source_size = head_source_object_output.content_length().unwrap(),
-                    target_size = head_target_object_output.content_length().unwrap(),
-                    key = key,
-                    "Checksums are same but sizes are different."
-                );
-            }
+            warn!(
+                name = FILTER_NAME,
+                checksum_algorithm = checksum_algorithm.as_ref().unwrap().to_string(),
+                source_checksum = source_checksum,
+                target_checksum = target_checksum.clone().unwrap_or_default(),
+                source_last_modified = source_last_modified,
+                target_last_modified = target_last_modified,
+                source_size = head_source_object_output.content_length().unwrap(),
+                target_size = head_target_object_output.content_length().unwrap(),
+                key = key,
+                "Checksums are same but sizes are different."
+            );
+        }
 
+        if checksums_match && !size_differs {
             let mut event_data = EventData::new(EventType::SYNC_FILTERED);
             event_data.key = Some(key.to_string());
             // skipcq: RS-W1070
@@ -788,7 +793,32 @@ impl ChecksumDiffDetector {
             );
         }
 
-        if source_checksum.as_ref().unwrap().as_str() == target_checksum {
+        // Different sizes always mean different content, even if the checksums match.
+        let size_differs = head_source_object_output.content_length().unwrap()
+            != head_target_object_output.content_length().unwrap();
+        let checksums_match = source_checksum.as_ref().unwrap().as_str() == target_checksum;
+        if checksums_match && size_differs {
+            warn!(
+                name = FILTER_NAME,
+                checksum_algorithm = checksum_algorithm.as_ref().unwrap().to_string(),
+                source_checksum = source_checksum.clone().unwrap_or_default(),
+                target_checksum = target_checksum.clone(),
+                source_last_modified = source_last_modified,
+                target_last_modified = target_last_modified,
+                source_size = head_source_object_output.content_length().unwrap(),
+                target_size = head_target_object_output.content_length().unwrap(),
+                key = key,
+                source_version_id = source_version_id.clone().unwrap_or_default(),
+                "Checksums are same but sizes are different."
+            );
+
+            self.target
+                .send_stats(SyncWarning { key: key.clone() })
+                .await;
+            self.target.set_warning();
+        }
+
+        if checksums_match && !size_differs {
             let mut event_data = EventData::new(EventType::SYNC_FILTERED);
             event_data.key = Some(key.to_string());
             // skipcq: RS-W1070
@@ -845,27 +875,6 @@ impl ChecksumDiffDetector {
                     .lock()
                     .unwrap()
                     .increment_checksum_matches();
-            }
-
-            if head_source_object_output.content_length().unwrap()
-                != head_target_object_output.content_length().unwrap()
-            {
-                warn!(
-                    name = FILTER_NAME,
-                    checksum_algorithm = checksum_algorithm.as_ref().unwrap().to_string(),
-                    source_checksum = source_checksum.unwrap_or_default(),
-                    target_checksum = target_checksum,
-                    source_last_modified = source_last_modified,
-                    target_last_modified = target_last_modified,
-                    source_size = head_source_object_output.content_length().unwrap(),
-                    target_size = head_target_object_output.content_length().unwrap(),
-                    key = key,
-                    source_version_id = source_version_id.unwrap_or_default(),
-                    "Checksums are same but sizes are different."
-                );
-
-                self.target.send_stats(SyncWarning { key }).await;
-                self.target.set_warning();
             }
 
             return Ok(false);
@@ -1017,8 +1026,9 @@ mod tests {
             .checksum_crc64_nvme(TEST_OBJECT_CHECKSUM)
             .build();
 
+        // Different sizes always mean different content, even if the checksums match.
         assert!(
-            !diff_detector
+            diff_detector
                 .is_source_local_checksum_different_from_target_s3("6byte.dat", &head_object_output)
                 .await
                 .unwrap()
@@ -1202,7 +1212,7 @@ mod tests {
             .build();
 
         assert!(
-            !diff_detector
+            diff_detector
                 .is_source_local_checksum_different_from_target_s3("6byte.dat", &head_object_output)
                 .await
                 .unwrap()
