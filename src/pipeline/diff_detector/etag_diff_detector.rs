@@ -21,6 +21,8 @@ use crate::types::{
 };
 
 const FILTER_NAME: &str = "ETagDiffDetector";
+const SIZE_MISMATCH_MESSAGE: &str =
+    "ETags are same but sizes are different. The object will be synced.";
 
 pub struct ETagDiffDetector {
     config: Config,
@@ -193,6 +195,26 @@ impl ETagDiffDetector {
         if source_e_tag == target_e_tag {
             if source_object.size() != head_target_object_output.content_length().unwrap() {
                 // Different sizes always mean different content, even if the ETags match.
+                let mut event_data = EventData::new(EventType::SYNC_WARNING);
+                event_data.key = Some(key.to_string());
+                // skipcq: RS-W1070
+                event_data.source_version_id = source_object.version_id().map(|v| v.to_string());
+                // skipcq: RS-W1070
+                event_data.target_version_id = head_target_object_output
+                    .version_id()
+                    .map(|v| v.to_string());
+                // skipcq: RS-W1070
+                event_data.source_etag = source_e_tag.clone();
+                // skipcq: RS-W1070
+                event_data.target_etag = target_e_tag.clone();
+                event_data.source_last_modified = Some(*source_object.last_modified());
+                event_data.target_last_modified = head_target_object_output.last_modified;
+                event_data.source_size = Some(source_object.size() as u64);
+                event_data.target_size =
+                    head_target_object_output.content_length().map(|v| v as u64);
+                event_data.message = Some(SIZE_MISMATCH_MESSAGE.to_string());
+                self.config.event_manager.trigger_event(event_data).await;
+
                 warn!(
                     name = FILTER_NAME,
                     source_e_tag = source_e_tag,
@@ -202,7 +224,8 @@ impl ETagDiffDetector {
                     source_size = source_object.size(),
                     target_size = head_target_object_output.content_length().unwrap(),
                     key = key,
-                    "ETags are same but sizes are different."
+                    "{}",
+                    SIZE_MISMATCH_MESSAGE
                 );
 
                 self.target
@@ -211,6 +234,33 @@ impl ETagDiffDetector {
                     })
                     .await;
                 self.target.set_warning();
+
+                if self.config.report_sync_status {
+                    info!(
+                        name = SYNC_REPORT_RECORD_NAME,
+                        type = SYNC_REPORT_ETAG_TYPE,
+                        status = SYNC_STATUS_MISMATCH,
+                        key = key,
+                        source_version_id = source_object.version_id().unwrap_or_default(),
+                        target_version_id = head_target_object_output
+                            .version_id
+                            .as_ref()
+                            .unwrap_or(&"".to_string()),
+                        source_e_tag = source_e_tag,
+                        target_e_tag = target_e_tag,
+                        source_last_modified = source_last_modified,
+                        target_last_modified = target_last_modified,
+                        source_size = source_object.size(),
+                        target_size = head_target_object_output.content_length().unwrap(),
+                        "{}",
+                        SIZE_MISMATCH_MESSAGE
+                    );
+
+                    self.sync_stats_report
+                        .lock()
+                        .unwrap()
+                        .increment_etag_mismatch();
+                }
 
                 return Ok(true);
             }
@@ -582,6 +632,27 @@ impl ETagDiffDetector {
                 != head_target_object_output.content_length().unwrap()
             {
                 // Different sizes always mean different content, even if the ETags match.
+                let mut event_data = EventData::new(EventType::SYNC_WARNING);
+                event_data.key = Some(key.to_string());
+                event_data.source_version_id = None;
+                // skipcq: RS-W1070
+                event_data.target_version_id = head_target_object_output
+                    .version_id()
+                    .map(|v| v.to_string());
+                // skipcq: RS-W1070
+                event_data.source_etag = source_e_tag.clone();
+                // skipcq: RS-W1070
+                event_data.target_etag = target_e_tag.clone();
+                event_data.source_last_modified =
+                    head_source_object_output.last_modified().copied();
+                event_data.target_last_modified = head_target_object_output.last_modified;
+                event_data.source_size =
+                    head_source_object_output.content_length().map(|v| v as u64);
+                event_data.target_size =
+                    head_target_object_output.content_length().map(|v| v as u64);
+                event_data.message = Some(SIZE_MISMATCH_MESSAGE.to_string());
+                self.config.event_manager.trigger_event(event_data).await;
+
                 warn!(
                     name = FILTER_NAME,
                     source_e_tag = source_e_tag,
@@ -591,7 +662,8 @@ impl ETagDiffDetector {
                     source_size = head_source_object_output.content_length().unwrap(),
                     target_size = head_target_object_output.content_length().unwrap(),
                     key = key,
-                    "ETags are same but sizes are different."
+                    "{}",
+                    SIZE_MISMATCH_MESSAGE
                 );
 
                 self.target
@@ -600,6 +672,33 @@ impl ETagDiffDetector {
                     })
                     .await;
                 self.target.set_warning();
+
+                if self.config.report_sync_status {
+                    info!(
+                        name = SYNC_REPORT_RECORD_NAME,
+                        type = SYNC_REPORT_ETAG_TYPE,
+                        status = SYNC_STATUS_MISMATCH,
+                        key = key,
+                        source_version_id = "",
+                        target_version_id = head_target_object_output
+                            .version_id
+                            .as_ref()
+                            .unwrap_or(&"".to_string()),
+                        source_e_tag = source_e_tag,
+                        target_e_tag = target_e_tag,
+                        source_last_modified = source_last_modified,
+                        target_last_modified = target_last_modified,
+                        source_size = head_source_object_output.content_length().unwrap(),
+                        target_size = head_target_object_output.content_length().unwrap(),
+                        "{}",
+                        SIZE_MISMATCH_MESSAGE
+                    );
+
+                    self.sync_stats_report
+                        .lock()
+                        .unwrap()
+                        .increment_etag_mismatch();
+                }
 
                 return Ok(true);
             }
@@ -779,6 +878,23 @@ impl ETagDiffDetector {
         if source_e_tag == target_e_tag {
             if source_object.size() != head_target_object_output.content_length().unwrap() {
                 // Different sizes always mean different content, even if the ETags match.
+                let mut event_data = EventData::new(EventType::SYNC_WARNING);
+                event_data.key = Some(key.to_string());
+                // skipcq: RS-W1070
+                event_data.source_version_id = source_object.version_id().map(|v| v.to_string());
+                event_data.target_version_id = None;
+                // skipcq: RS-W1070
+                event_data.source_etag = source_e_tag.clone();
+                // skipcq: RS-W1070
+                event_data.target_etag = target_e_tag.clone();
+                event_data.source_last_modified = Some(*source_object.last_modified());
+                event_data.target_last_modified = head_target_object_output.last_modified;
+                event_data.source_size = Some(source_object.size() as u64);
+                event_data.target_size =
+                    head_target_object_output.content_length().map(|v| v as u64);
+                event_data.message = Some(SIZE_MISMATCH_MESSAGE.to_string());
+                self.config.event_manager.trigger_event(event_data).await;
+
                 warn!(
                     name = FILTER_NAME,
                     source_e_tag = source_e_tag,
@@ -788,7 +904,8 @@ impl ETagDiffDetector {
                     source_size = source_object.size(),
                     target_size = head_target_object_output.content_length().unwrap(),
                     key = key,
-                    "ETags are same but sizes are different."
+                    "{}",
+                    SIZE_MISMATCH_MESSAGE
                 );
 
                 self.target
@@ -797,6 +914,30 @@ impl ETagDiffDetector {
                     })
                     .await;
                 self.target.set_warning();
+
+                if self.config.report_sync_status {
+                    info!(
+                        name = SYNC_REPORT_RECORD_NAME,
+                        type = SYNC_REPORT_ETAG_TYPE,
+                        status = SYNC_STATUS_MISMATCH,
+                        key = key,
+                        source_version_id = source_object.version_id().unwrap_or_default(),
+                        target_version_id = "",
+                        source_e_tag = source_e_tag,
+                        target_e_tag = target_e_tag,
+                        source_last_modified = source_last_modified,
+                        target_last_modified = target_last_modified,
+                        source_size = source_object.size(),
+                        target_size = head_target_object_output.content_length().unwrap(),
+                        "{}",
+                        SIZE_MISMATCH_MESSAGE
+                    );
+
+                    self.sync_stats_report
+                        .lock()
+                        .unwrap()
+                        .increment_etag_mismatch();
+                }
 
                 return Ok(true);
             }
@@ -1062,7 +1203,8 @@ mod tests {
             "s3://dummy-source-bucket/dir1/",
             "s3://dummy-target-bucket/dir1/",
         ];
-        let (diff_detector, has_warning, stats_receiver) = create_diff_detector(args).await;
+        let (mut diff_detector, has_warning, stats_receiver) = create_diff_detector(args).await;
+        let events = record_events_and_report(&mut diff_detector);
 
         let head_object_output = head_object::builders::HeadObjectOutputBuilder::default()
             .set_content_length(Some(6))
@@ -1086,6 +1228,7 @@ mod tests {
         );
         assert!(has_warning.load(Ordering::SeqCst));
         assert!(has_sync_warning(&stats_receiver));
+        assert_size_mismatch_reported(&diff_detector, &events);
     }
 
     #[tokio::test]
@@ -1198,7 +1341,8 @@ mod tests {
             "./test_data/source/dir1/",
             "s3://dummy-target-bucket/dir1/",
         ];
-        let (diff_detector, has_warning, stats_receiver) = create_diff_detector(args).await;
+        let (mut diff_detector, has_warning, stats_receiver) = create_diff_detector(args).await;
+        let events = record_events_and_report(&mut diff_detector);
 
         let head_object_output = head_object::builders::HeadObjectOutputBuilder::default()
             .set_content_length(Some(5))
@@ -1222,6 +1366,7 @@ mod tests {
         );
         assert!(has_warning.load(Ordering::SeqCst));
         assert!(has_sync_warning(&stats_receiver));
+        assert_size_mismatch_reported(&diff_detector, &events);
     }
 
     #[tokio::test]
@@ -1335,7 +1480,8 @@ mod tests {
             "s3://dummy-source-bucket/dir1/",
             "./test_data/target/dir1/",
         ];
-        let (diff_detector, has_warning, stats_receiver) = create_diff_detector(args).await;
+        let (mut diff_detector, has_warning, stats_receiver) = create_diff_detector(args).await;
+        let events = record_events_and_report(&mut diff_detector);
 
         let head_object_output = head_object::builders::HeadObjectOutputBuilder::default()
             .set_content_length(Some(5))
@@ -1359,6 +1505,7 @@ mod tests {
         );
         assert!(has_warning.load(Ordering::SeqCst));
         assert!(has_sync_warning(&stats_receiver));
+        assert_size_mismatch_reported(&diff_detector, &events);
     }
 
     #[tokio::test]
@@ -1818,6 +1965,55 @@ mod tests {
             }
         }
         found
+    }
+
+    type RecordedEvents = Arc<Mutex<Vec<(EventType, Option<String>)>>>;
+
+    // Records the type and message of every event.
+    #[derive(Clone, Default)]
+    struct RecordingEventCallback {
+        events: RecordedEvents,
+    }
+
+    #[async_trait]
+    impl crate::types::event_callback::EventCallback for RecordingEventCallback {
+        async fn on_event(&mut self, event_data: EventData) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((event_data.event_type, event_data.message));
+        }
+    }
+
+    // Turns on --report-sync-status and records the events that the diff detector triggers.
+    fn record_events_and_report(diff_detector: &mut ETagDiffDetector) -> RecordedEvents {
+        diff_detector.config.report_sync_status = true;
+        let callback = RecordingEventCallback::default();
+        let events = callback.events.clone();
+        diff_detector.config.event_manager.register_callback(
+            EventType::ALL_EVENTS,
+            callback,
+            false,
+        );
+        events
+    }
+
+    fn assert_size_mismatch_reported(diff_detector: &ETagDiffDetector, events: &RecordedEvents) {
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|(event_type, message)| {
+            *event_type == EventType::SYNC_WARNING
+                && message.as_deref() == Some(SIZE_MISMATCH_MESSAGE)
+        }));
+        assert!(
+            !events
+                .iter()
+                .any(|(event_type, _)| *event_type == EventType::SYNC_FILTERED)
+        );
+
+        let report = diff_detector.sync_stats_report.lock().unwrap();
+        assert_eq!(report.etag_mismatch, 1);
+        assert_eq!(report.etag_matches, 0);
+        assert_eq!(report.etag_unknown, 0);
     }
 
     // Far in the future, so the target is always newer than the local source file.
