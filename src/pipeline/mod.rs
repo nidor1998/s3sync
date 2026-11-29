@@ -2127,6 +2127,76 @@ mod tests {
         assert!(target_dir.path().join("a").exists());
     }
 
+    #[tokio::test]
+    async fn only_one_of_two_s3_keys_sharing_a_local_file_is_synced() {
+        use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
+
+        init_dummy_tracing_subscriber();
+
+        // With the prefix "dir", the keys are "a" and "/a": both are stored in the local file "a".
+        let fake_s3 = FakeS3::start_with(|request| {
+            if request.method == "GET" && request.target.contains("list-type=2") {
+                let contents: String = ["dir/a", "dira"]
+                    .iter()
+                    .map(|key| {
+                        format!(
+                            "<Contents><Key>{key}</Key>\
+                             <LastModified>2020-01-01T00:00:00.000Z</LastModified>\
+                             <ETag>&quot;0123456789abcdef0123456789abcdef&quot;</ETag>\
+                             <Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>"
+                        )
+                    })
+                    .collect();
+                return FakeResponse::xml(
+                    200,
+                    &format!(
+                        "<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+                    ),
+                );
+            }
+            FakeResponse::xml(500, "<Error><Code>InternalError</Code></Error>")
+        })
+        .await;
+
+        // The target is empty, so every object that reaches the syncer is requested.
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_path = format!("{}/", target_dir.path().to_str().unwrap());
+        let args = vec![
+            "s3sync",
+            "--source-access-key",
+            "source_access_key",
+            "--source-secret-access-key",
+            "source_secret_access_key",
+            "--source-region",
+            "us-east-1",
+            "--source-endpoint-url",
+            fake_s3.endpoint_url.as_str(),
+            "--source-force-path-style",
+            "--aws-max-attempts",
+            "1",
+            "--force-retry-count",
+            "1",
+            "--force-retry-interval-milliseconds",
+            "1",
+            "--delete",
+            "s3://source-bucket/dir",
+            target_path.as_str(),
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+
+        let mut pipeline = Pipeline::new(config, create_pipeline_cancellation_token()).await;
+        pipeline.run().await;
+
+        let requests = fake_s3.requests();
+        let requested_keys: std::collections::HashSet<&str> = requests
+            .iter()
+            .filter(|request| !request.target.contains("list-type=2"))
+            .map(|request| request.target.split('?').next().unwrap())
+            .collect();
+        assert_eq!(requested_keys.len(), 1, "{requested_keys:?}");
+        assert!(pipeline.has_warning());
+    }
+
     fn init_dummy_tracing_subscriber() {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(

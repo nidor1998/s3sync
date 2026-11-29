@@ -35,7 +35,7 @@ impl KeyAggregator {
                 result = self.base.receiver.as_ref().unwrap().recv() => {
                     match result {
                         Ok(object) => {
-                            insert_key_map_key(
+                            let inserted = insert_key_map_key(
                                 &self.base.config.key_map_key(object.key()),
                                 &object,
                                 key_map,
@@ -43,6 +43,21 @@ impl KeyAggregator {
                                 // More than one S3 key can be stored in the same local file.
                                 self.base.config.is_target_local(),
                             );
+                            if !inserted {
+                                // Passing the object on would let two workers compare with, and
+                                // write, the same local file at once: its content would be that
+                                // of whichever object finished last.
+                                self.base.set_warning();
+
+                                if self.base.config.warn_as_error {
+                                    return Err(anyhow::anyhow!(
+                                        "another object is stored in the same local file: {}",
+                                        object.key()
+                                    ));
+                                }
+
+                                continue;
+                            }
                             if self.base.send(object).await? == SendResult::Closed {
                                 return Ok(());
                             }
@@ -67,13 +82,15 @@ fn insert_key(object: &S3syncObject, key_map: &ObjectKeyMap, sha1_digest_require
     insert_key_map_key(object.key(), object, key_map, sha1_digest_required, false);
 }
 
+/// Inserts the object into the key map, and returns `false` if the key map already has an object
+/// with the same key (only with `duplicate_allowed`; panics otherwise).
 fn insert_key_map_key(
     key_map_key: &str,
     object: &S3syncObject,
     key_map: &ObjectKeyMap,
     sha1_digest_required: bool,
     duplicate_allowed: bool,
-) {
+) -> bool {
     let object_key = if sha1_digest_required {
         ObjectKey::KeySHA1Digest(sha1_digest_from_key(key_map_key))
     } else {
@@ -92,12 +109,13 @@ fn insert_key_map_key(
         warn!(
             key = object.key(),
             local_key = key_map_key,
-            "another object is stored in the same local file."
+            "another object is stored in the same local file. skipping."
         );
-        return;
+        return false;
     }
 
     key_map.insert(object_key, build_object_key_entry(object));
+    true
 }
 
 fn build_object_key_entry(object: &S3syncObject) -> ObjectEntry {
@@ -373,6 +391,70 @@ mod tests {
             .unwrap()
             .get(&ObjectKey::KeyString("test-key1".to_string()))
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn aggregate_skips_an_object_stored_in_the_same_local_file() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--allow-both-local-storage",
+            "--delete",
+            "./test_data/source/dir1/",
+            "./test_data/target/dir1/",
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let cancellation_token = create_pipeline_cancellation_token();
+        let (previous_stage_sender, previous_stage_receiver) =
+            async_channel::bounded::<S3syncObject>(1000);
+        let (sender, receiver) = async_channel::bounded::<S3syncObject>(1000);
+        let has_warning = Arc::new(AtomicBool::new(false));
+
+        let base = Stage {
+            config,
+            source: None,
+            target: None,
+            receiver: Some(previous_stage_receiver),
+            sender: Some(sender),
+            cancellation_token,
+            has_warning: has_warning.clone(),
+        };
+
+        let key_aggregator = KeyAggregator { base };
+        let key_map = ObjectKeyMap::new(Mutex::new(HashMap::new()));
+
+        // "a", "/a" and "//a" are all stored in the local file "a".
+        for (key, size) in [("a", 1), ("/a", 2), ("//a", 3), ("b", 4)] {
+            let object = S3syncObject::NotVersioning(
+                Object::builder()
+                    .key(key)
+                    .size(size)
+                    .last_modified(DateTime::from_secs(1))
+                    .build(),
+            );
+            previous_stage_sender.send(object).await.unwrap();
+        }
+        previous_stage_sender.close();
+
+        key_aggregator.aggregate(&key_map).await.unwrap();
+
+        // Only the first object of the local file "a" is passed on, so that the file is
+        // never written by two workers at once.
+        assert_eq!(receiver.len(), 2);
+        assert_eq!(receiver.recv().await.unwrap().key(), "a");
+        assert_eq!(receiver.recv().await.unwrap().key(), "b");
+
+        let key_map = key_map.lock().unwrap();
+        assert_eq!(key_map.len(), 2);
+        assert_eq!(
+            key_map
+                .get(&ObjectKey::KeyString("a".to_string()))
+                .unwrap()
+                .content_length,
+            1
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[tokio::test]
