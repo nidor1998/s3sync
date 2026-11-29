@@ -147,10 +147,13 @@ pub async fn create_temp_file_from_key(path: &Path, key: &str) -> Result<NamedTe
 /// The temporary file is 0o600 while it is written and verified. On Unix, just before the rename,
 /// it gets its final mode:
 /// - when an existing regular file is overwritten, its permission bits (except
-///   setuid/setgid/sticky), so that overwriting never loosens or tightens access that was set on
-///   it;
+///   setuid/setgid/sticky), so that overwriting never loosens access that was set on it. The new
+///   file is owned by the user running the sync, so it is first given the old file's group
+///   (which succeeds when that user is a member of it). When it still has another group, its
+///   group bits are restricted to the old file's "other" bits, because the members of the new
+///   group may only have had "other" access to the old file;
 /// - otherwise, the mode that any new file created in that directory gets (0o666 restricted by
-///   the umask, or by a default ACL).
+///   the umask, or by a default ACL). It is probed once per directory and cached.
 ///
 /// The data is already written and verified at this point, so a failure to work out or apply the
 /// final mode does not fail the transfer: a warning is logged and the file is persisted with
@@ -161,7 +164,7 @@ pub fn persist_temp_file(temp_file: NamedTempFile, real_path: &Path) -> Result<(
     {
         use std::os::unix::fs::PermissionsExt;
         let directory = temp_file.path().parent().unwrap_or(Path::new("."));
-        if let Some(mode) = final_mode(real_path, directory) {
+        if let Some(mode) = final_mode(temp_file.as_file(), real_path, directory) {
             if let Err(e) = temp_file
                 .as_file()
                 .set_permissions(std::fs::Permissions::from_mode(mode))
@@ -181,14 +184,15 @@ pub fn persist_temp_file(temp_file: NamedTempFile, real_path: &Path) -> Result<(
     Ok(())
 }
 
-/// Returns the final mode for a file that is persisted to `real_path` from a temporary file in
-/// `directory`, or `None` (after logging a warning) when it cannot be worked out.
+/// Returns the final mode for `temp_file`, which is persisted to `real_path` from `directory`,
+/// or `None` (after logging a warning) when it cannot be worked out.
+///
+/// When `real_path` is an existing regular file, `temp_file` may also be given its group.
 #[cfg(unix)]
-fn final_mode(real_path: &Path, directory: &Path) -> Option<u32> {
-    use std::os::unix::fs::PermissionsExt;
+fn final_mode(temp_file: &std::fs::File, real_path: &Path, directory: &Path) -> Option<u32> {
     match std::fs::symlink_metadata(real_path) {
-        Ok(metadata) if metadata.is_file() => Some(metadata.permissions().mode() & 0o777),
-        _ => match new_file_mode_in(directory) {
+        Ok(metadata) if metadata.is_file() => Some(existing_file_mode(temp_file, &metadata)),
+        _ => match cached_new_file_mode_in(directory) {
             Ok(mode) => Some(mode),
             Err(e) => {
                 let path = real_path.to_string_lossy();
@@ -201,6 +205,93 @@ fn final_mode(real_path: &Path, directory: &Path) -> Option<u32> {
             }
         },
     }
+}
+
+/// Returns the mode for `temp_file` that replaces the existing file described by `existing`.
+///
+/// `temp_file` is first given the existing file's group when it has another one. If that fails,
+/// the group bits are restricted to the existing file's "other" bits, so that the members of the
+/// new group get no access that they did not have to the existing file.
+#[cfg(unix)]
+fn existing_file_mode(temp_file: &std::fs::File, existing: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mode = existing.permissions().mode() & 0o777;
+
+    let same_group = match temp_file.metadata() {
+        Ok(metadata) if metadata.gid() == existing.gid() => true,
+        Ok(_) => match std::os::unix::fs::fchown(temp_file, None, Some(existing.gid())) {
+            Ok(()) => true,
+            Err(e) => {
+                debug!(
+                    gid = existing.gid(),
+                    error = e.to_string(),
+                    "failed to give the new file the group of the file it replaces."
+                );
+                false
+            }
+        },
+        Err(e) => {
+            debug!(
+                error = e.to_string(),
+                "failed to read the group of the new file."
+            );
+            false
+        }
+    };
+
+    if same_group {
+        mode
+    } else {
+        restrict_group_bits_to_other_bits(mode)
+    }
+}
+
+#[cfg(unix)]
+fn restrict_group_bits_to_other_bits(mode: u32) -> u32 {
+    let other_bits_as_group_bits = (mode & 0o007) << 3;
+    (mode & 0o707) | (mode & other_bits_as_group_bits)
+}
+
+/// The maximum number of directories whose probed new file mode is cached. The cache is cleared
+/// when it is full, so that it stays small when a sync writes to very many directories.
+#[cfg(unix)]
+const NEW_FILE_MODE_CACHE_CAPACITY: usize = 1024;
+
+#[cfg(unix)]
+static NEW_FILE_MODE_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, u32>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Returns `new_file_mode_in(directory)`, probing each directory only once.
+///
+/// Files are usually written to a few directories many times, so probing for every new file
+/// would double the metadata operations of a sync to an empty directory. A failed probe is not
+/// cached, so it is retried for the next file.
+#[cfg(unix)]
+fn cached_new_file_mode_in(directory: &Path) -> Result<u32> {
+    if let Some(mode) = lock_new_file_mode_cache().get(directory) {
+        return Ok(*mode);
+    }
+
+    // The probe is done without the lock, so that a slow filesystem does not block the other
+    // workers. Two workers may probe the same directory at the same time, which is harmless.
+    let mode = new_file_mode_in(directory)?;
+
+    let mut cache = lock_new_file_mode_cache();
+    if cache.len() >= NEW_FILE_MODE_CACHE_CAPACITY {
+        cache.clear();
+    }
+    cache.insert(directory.to_path_buf(), mode);
+    Ok(mode)
+}
+
+#[cfg(unix)]
+fn lock_new_file_mode_cache()
+-> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, u32>> {
+    // The cache only holds plain values, so it is still valid after a panic in another thread.
+    NEW_FILE_MODE_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Returns the mode that a new file created with 0o666 in `directory` gets.
@@ -500,10 +591,15 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let missing_directory = dir.path().join("missing");
+        let temp_file = NamedTempFile::new_in(dir.path()).unwrap();
 
         // A new file whose mode cannot be probed is left as it is instead of failing.
         assert_eq!(
-            final_mode(&dir.path().join("new.dat"), &missing_directory),
+            final_mode(
+                temp_file.as_file(),
+                &dir.path().join("new.dat"),
+                &missing_directory
+            ),
             None
         );
 
@@ -511,7 +607,81 @@ mod tests {
         let existing_path = dir.path().join("existing.dat");
         std::fs::write(&existing_path, b"old").unwrap();
         std::fs::set_permissions(&existing_path, std::fs::Permissions::from_mode(0o640)).unwrap();
-        assert_eq!(final_mode(&existing_path, &missing_directory), Some(0o640));
+        assert_eq!(
+            final_mode(temp_file.as_file(), &existing_path, &missing_directory),
+            Some(0o640)
+        );
+    }
+
+    #[test]
+    #[cfg(target_family = "unix")]
+    fn new_file_mode_is_probed_once_per_directory() {
+        init_dummy_tracing_subscriber();
+
+        let dir = tempfile::tempdir().unwrap();
+        let directory = dir.path().join("probed");
+        std::fs::create_dir(&directory).unwrap();
+
+        let mode = cached_new_file_mode_in(&directory).unwrap();
+        assert_eq!(mode, new_file_mode_in(&directory).unwrap());
+
+        // The directory is not probed again, so the cached mode is returned even though a probe
+        // would now fail.
+        std::fs::remove_dir(&directory).unwrap();
+        assert!(new_file_mode_in(&directory).is_err());
+        assert_eq!(cached_new_file_mode_in(&directory).unwrap(), mode);
+
+        // A failed probe is not cached.
+        let missing_directory = dir.path().join("missing");
+        assert!(cached_new_file_mode_in(&missing_directory).is_err());
+        std::fs::create_dir(&missing_directory).unwrap();
+        assert!(cached_new_file_mode_in(&missing_directory).is_ok());
+    }
+
+    #[test]
+    #[cfg(target_family = "unix")]
+    fn restrict_group_bits_to_other_bits_test() {
+        assert_eq!(restrict_group_bits_to_other_bits(0o660), 0o600);
+        assert_eq!(restrict_group_bits_to_other_bits(0o664), 0o644);
+        assert_eq!(restrict_group_bits_to_other_bits(0o646), 0o646);
+        assert_eq!(restrict_group_bits_to_other_bits(0o674), 0o644);
+        assert_eq!(restrict_group_bits_to_other_bits(0o777), 0o777);
+        assert_eq!(restrict_group_bits_to_other_bits(0o000), 0o000);
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn persist_temp_file_keeps_the_group_of_an_existing_file() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        init_dummy_tracing_subscriber();
+
+        let dir = tempfile::tempdir().unwrap();
+        let existing_path = dir.path().join("existing.dat");
+        std::fs::write(&existing_path, b"old").unwrap();
+        let directory_gid = std::fs::metadata(&existing_path).unwrap().gid();
+
+        // Another group that this user is a member of, so that the existing file can be given it.
+        let mut groups = vec![0 as libc::gid_t; 1024];
+        // SAFETY: groups has room for groups.len() entries.
+        let count = unsafe { libc::getgroups(groups.len() as libc::c_int, groups.as_mut_ptr()) };
+        assert!(count >= 0, "getgroups() failed");
+        groups.truncate(count as usize);
+        let Some(other_gid) = groups.into_iter().find(|gid| *gid != directory_gid) else {
+            return;
+        };
+        std::os::unix::fs::chown(&existing_path, None, Some(other_gid)).unwrap();
+        std::fs::set_permissions(&existing_path, std::fs::Permissions::from_mode(0o660)).unwrap();
+
+        let temp_file = create_temp_file_from_key(dir.path(), "existing.dat")
+            .await
+            .unwrap();
+        assert_eq!(temp_file.as_file().metadata().unwrap().gid(), directory_gid);
+        persist_temp_file(temp_file, &existing_path).unwrap();
+
+        let metadata = std::fs::metadata(&existing_path).unwrap();
+        assert_eq!(metadata.gid(), other_gid);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o660);
     }
 
     #[tokio::test]
