@@ -99,10 +99,14 @@ impl ChecksumDiffDetector {
 
         let key = key.to_string();
 
-        let source_last_modified =
-            to_rfc3339_millis(head_source_object_output.last_modified().unwrap());
-        let target_last_modified =
-            to_rfc3339_millis(head_target_object_output.last_modified().unwrap());
+        let source_last_modified = head_source_object_output
+            .last_modified()
+            .map(to_rfc3339_millis)
+            .unwrap_or_default();
+        let target_last_modified = head_target_object_output
+            .last_modified()
+            .map(to_rfc3339_millis)
+            .unwrap_or_default();
 
         let checksum_algorithm = if self.config.filter_config.check_checksum_algorithm.is_some() {
             self.config.filter_config.check_checksum_algorithm.clone()
@@ -368,10 +372,14 @@ impl ChecksumDiffDetector {
             checksum_algorithm.clone(),
         );
 
-        let source_last_modified =
-            to_rfc3339_millis(head_source_object_output.last_modified().unwrap());
-        let target_last_modified =
-            to_rfc3339_millis(head_target_object_output.last_modified().unwrap());
+        let source_last_modified = head_source_object_output
+            .last_modified()
+            .map(to_rfc3339_millis)
+            .unwrap_or_default();
+        let target_last_modified = head_target_object_output
+            .last_modified()
+            .map(to_rfc3339_millis)
+            .unwrap_or_default();
 
         if target_checksum.is_none() {
             self.target
@@ -653,10 +661,14 @@ impl ChecksumDiffDetector {
             checksum_algorithm.clone(),
         );
 
-        let source_last_modified =
-            to_rfc3339_millis(head_source_object_output.last_modified().unwrap());
-        let target_last_modified =
-            to_rfc3339_millis(head_target_object_output.last_modified().unwrap());
+        let source_last_modified = head_source_object_output
+            .last_modified()
+            .map(to_rfc3339_millis)
+            .unwrap_or_default();
+        let target_last_modified = head_target_object_output
+            .last_modified()
+            .map(to_rfc3339_millis)
+            .unwrap_or_default();
 
         if source_checksum.is_none() {
             let mut event_data = EventData::new(EventType::SYNC_WARNING);

@@ -1772,8 +1772,21 @@ impl StorageTrait for LocalStorage {
         }
 
         if path.is_dir() {
+            // A file cannot be written over a directory, so a key that does not represent a
+            // directory must not be reported as an existing object.
+            if !fs_util::is_key_a_directory(key) {
+                return Err(anyhow!(
+                    "the local path for the key is a directory. key={}, path={}.",
+                    key,
+                    path.to_string_lossy()
+                ));
+            }
+
             return Ok(HeadObjectOutputBuilder::default()
                 .set_content_length(Some(0))
+                .last_modified(DateTime::from(
+                    tokio::fs::metadata(&path).await?.modified()?,
+                ))
                 .build());
         }
 
@@ -3616,6 +3629,68 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(head_object_output.content_length().unwrap(), 6);
+        assert!(head_object_output.last_modified().is_some());
+    }
+
+    #[tokio::test]
+    async fn head_object_directory_for_non_directory_key_is_error() {
+        init_dummy_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp_dir.path().join("photos")).unwrap();
+
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+        let config = build_parallel_listing_test_config(&target_path, "1");
+        let storage = build_local_storage_struct(
+            &config,
+            create_pipeline_cancellation_token(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // A file cannot be written over the directory, so the key must not be reported as an
+        // existing object (with no last modified time).
+        let result = storage
+            .head_object(
+                "photos",
+                None,
+                None,
+                None,
+                None,
+                SseCustomerKey { key: None },
+                None,
+            )
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn head_object_directory_marker_key() {
+        init_dummy_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp_dir.path().join("photos")).unwrap();
+
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+        let config = build_parallel_listing_test_config(&target_path, "1");
+        let storage = build_local_storage_struct(
+            &config,
+            create_pipeline_cancellation_token(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let head_object_output = storage
+            .head_object(
+                "photos/",
+                None,
+                None,
+                None,
+                None,
+                SseCustomerKey { key: None },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_object_output.content_length().unwrap(), 0);
         assert!(head_object_output.last_modified().is_some());
     }
 
