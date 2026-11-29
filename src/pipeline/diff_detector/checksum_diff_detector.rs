@@ -22,8 +22,7 @@ use crate::types::{
 use crate::{Config, types};
 
 const FILTER_NAME: &str = "ChecksumDiffDetector";
-const SIZE_MISMATCH_MESSAGE: &str =
-    "Checksums are same but sizes are different. The object will be synced.";
+const SIZE_MISMATCH_MESSAGE: &str = "Checksums are same but sizes are different.";
 pub struct ChecksumDiffDetector {
     config: Config,
     source: Storage,
@@ -161,6 +160,7 @@ impl ChecksumDiffDetector {
             head_target_object_output,
             checksum_algorithm.clone(),
         );
+        let resolved_checksum_algorithm = checksum_algorithm.clone();
         let checksum_algorithm = checksum_algorithm.unwrap().to_string();
 
         let sync_by_mtime = self
@@ -246,8 +246,7 @@ impl ChecksumDiffDetector {
             let mut event_data = EventData::new(EventType::SYNC_WARNING);
             event_data.key = Some(key.to_string());
             // skipcq: RS-W1070
-            event_data.checksum_algorithm =
-                self.config.filter_config.check_checksum_algorithm.clone();
+            event_data.checksum_algorithm = resolved_checksum_algorithm;
             // skipcq: RS-W1070
             event_data.source_checksum = source_checksum.clone();
             // skipcq: RS-W1070
@@ -285,6 +284,31 @@ impl ChecksumDiffDetector {
                 .send_stats(SyncWarning { key: key.clone() })
                 .await;
             self.target.set_warning();
+
+            if self.config.report_sync_status {
+                info!(
+                    name = SYNC_REPORT_RECORD_NAME,
+                    type = SYNC_REPORT_CHECKSUM_TYPE,
+                    status = SYNC_STATUS_MISMATCH,
+                    key = key,
+                    checksum_algorithm = checksum_algorithm,
+                    source_checksum = source_checksum.clone().unwrap_or_default(),
+                    target_checksum = target_checksum.clone().unwrap_or_default(),
+                    source_version_id = source_version_id.clone().unwrap_or_default(),
+                    target_version_id = head_target_object_output.version_id().unwrap_or_default(),
+                    source_last_modified = source_last_modified,
+                    target_last_modified = target_last_modified,
+                    source_size = head_source_object_output.content_length().unwrap(),
+                    target_size = head_target_object_output.content_length().unwrap(),
+                    "{}",
+                    SIZE_MISMATCH_MESSAGE
+                );
+
+                self.sync_stats_report
+                    .lock()
+                    .unwrap()
+                    .increment_checksum_mismatch();
+            }
 
             return Ok(true);
         }
@@ -580,8 +604,7 @@ impl ChecksumDiffDetector {
             let mut event_data = EventData::new(EventType::SYNC_WARNING);
             event_data.key = Some(key.to_string());
             // skipcq: RS-W1070
-            event_data.checksum_algorithm =
-                self.config.filter_config.check_checksum_algorithm.clone();
+            event_data.checksum_algorithm = checksum_algorithm.clone();
             // skipcq: RS-W1070
             event_data.source_checksum = Some(source_checksum.clone());
             // skipcq: RS-W1070
@@ -611,6 +634,31 @@ impl ChecksumDiffDetector {
                 "{}",
                 SIZE_MISMATCH_MESSAGE
             );
+
+            if self.config.report_sync_status {
+                info!(
+                    name = SYNC_REPORT_RECORD_NAME,
+                    type = SYNC_REPORT_CHECKSUM_TYPE,
+                    status = SYNC_STATUS_MISMATCH,
+                    key = key,
+                    checksum_algorithm = checksum_algorithm.as_ref().unwrap().to_string(),
+                    source_checksum = source_checksum.clone(),
+                    target_checksum = target_checksum.clone().unwrap_or_default(),
+                    source_version_id = "",
+                    target_version_id = head_target_object_output.version_id().unwrap_or_default(),
+                    source_last_modified = source_last_modified,
+                    target_last_modified = target_last_modified,
+                    source_size = head_source_object_output.content_length().unwrap(),
+                    target_size = head_target_object_output.content_length().unwrap(),
+                    "{}",
+                    SIZE_MISMATCH_MESSAGE
+                );
+
+                self.sync_stats_report
+                    .lock()
+                    .unwrap()
+                    .increment_checksum_mismatch();
+            }
 
             return Ok(true);
         }
@@ -903,8 +951,7 @@ impl ChecksumDiffDetector {
             let mut event_data = EventData::new(EventType::SYNC_WARNING);
             event_data.key = Some(key.to_string());
             // skipcq: RS-W1070
-            event_data.checksum_algorithm =
-                self.config.filter_config.check_checksum_algorithm.clone();
+            event_data.checksum_algorithm = checksum_algorithm.clone();
             // skipcq: RS-W1070
             event_data.source_checksum = source_checksum.clone();
             event_data.target_checksum = Some(target_checksum.clone());
@@ -940,6 +987,31 @@ impl ChecksumDiffDetector {
                 .send_stats(SyncWarning { key: key.clone() })
                 .await;
             self.target.set_warning();
+
+            if self.config.report_sync_status {
+                info!(
+                    name = SYNC_REPORT_RECORD_NAME,
+                    type = SYNC_REPORT_CHECKSUM_TYPE,
+                    status = SYNC_STATUS_MISMATCH,
+                    key = key,
+                    checksum_algorithm = checksum_algorithm.as_ref().unwrap().to_string(),
+                    source_checksum = source_checksum.clone().unwrap_or_default(),
+                    target_checksum = target_checksum.clone(),
+                    source_version_id = source_version_id.clone().unwrap_or_default(),
+                    target_version_id = head_target_object_output.version_id().unwrap_or_default(),
+                    source_last_modified = source_last_modified,
+                    target_last_modified = target_last_modified,
+                    source_size = head_source_object_output.content_length().unwrap(),
+                    target_size = head_target_object_output.content_length().unwrap(),
+                    "{}",
+                    SIZE_MISMATCH_MESSAGE
+                );
+
+                self.sync_stats_report
+                    .lock()
+                    .unwrap()
+                    .increment_checksum_mismatch();
+            }
 
             return Ok(true);
         }
@@ -1845,9 +1917,9 @@ mod tests {
         }
     }
 
-    type RecordedEvents = Arc<Mutex<Vec<(EventType, Option<String>)>>>;
+    type RecordedEvents = Arc<Mutex<Vec<(EventType, Option<String>, Option<ChecksumAlgorithm>)>>>;
 
-    // Records the type and message of every event.
+    // Records the type, message and checksum algorithm of every event.
     #[derive(Clone, Default)]
     struct RecordingEventCallback {
         events: RecordedEvents,
@@ -1856,10 +1928,11 @@ mod tests {
     #[async_trait]
     impl crate::types::event_callback::EventCallback for RecordingEventCallback {
         async fn on_event(&mut self, event_data: EventData) {
-            self.events
-                .lock()
-                .unwrap()
-                .push((event_data.event_type, event_data.message));
+            self.events.lock().unwrap().push((
+                event_data.event_type,
+                event_data.message,
+                event_data.checksum_algorithm,
+            ));
         }
     }
 
@@ -1875,9 +1948,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|(event_type, message)| {
+                .any(|(event_type, message, checksum_algorithm)| {
                     *event_type == EventType::SYNC_WARNING
                         && message.as_deref() == Some(SIZE_MISMATCH_MESSAGE)
+                        && *checksum_algorithm == Some(ChecksumAlgorithm::Crc64Nvme)
                 })
         }
 
@@ -1886,17 +1960,23 @@ mod tests {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|(event_type, _)| *event_type == expected)
+                .any(|(event_type, _, _)| *event_type == expected)
         }
     }
 
     // The source is wrapped so that head_object() returns TEST_OBJECT_CHECKSUM, like an S3 source.
     // The target is local storage, and the target head_object output is given by each test.
     async fn create_size_mismatch_test_context() -> SizeMismatchTestContext {
+        create_size_mismatch_test_context_with_check_option("--check-additional-checksum").await
+    }
+
+    async fn create_size_mismatch_test_context_with_check_option(
+        check_option: &str,
+    ) -> SizeMismatchTestContext {
         let args = vec![
             "s3sync",
             "--allow-both-local-storage",
-            "--check-additional-checksum",
+            check_option,
             "CRC64NVME",
             "--report-sync-status",
             "./test_data/source/dir1/",
@@ -1958,9 +2038,9 @@ mod tests {
         assert!(context.has_size_mismatch_warning_event());
         assert!(!context.has_event(EventType::SYNC_FILTERED));
 
-        // A size mismatch is not a checksum mismatch.
+        // With --report-sync-status, a size mismatch is reported as a mismatch, like the ETag detector does.
         let report = context.diff_detector.sync_stats_report.lock().unwrap();
-        assert_eq!(report.checksum_mismatch, 0);
+        assert_eq!(report.checksum_mismatch, 1);
         assert_eq!(report.checksum_matches, 0);
     }
 
@@ -2001,6 +2081,26 @@ mod tests {
         let context = create_size_mismatch_test_context().await;
 
         // Different sizes always mean different content, even if the checksums match.
+        assert!(
+            context
+                .diff_detector
+                .are_different_checksums("6byte.dat", None, &build_target_head_object_output(5))
+                .await
+                .unwrap()
+        );
+        assert_size_mismatch_reported(&context);
+    }
+
+    #[tokio::test]
+    async fn are_different_checksums_same_checksum_different_size_mtime_mode() {
+        init_dummy_tracing_subscriber();
+
+        // The SYNC_WARNING event must carry the algorithm from --check-mtime-and-additional-checksum.
+        let context = create_size_mismatch_test_context_with_check_option(
+            "--check-mtime-and-additional-checksum",
+        )
+        .await;
+
         assert!(
             context
                 .diff_detector
