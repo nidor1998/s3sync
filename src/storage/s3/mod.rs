@@ -828,7 +828,7 @@ impl StorageTrait for S3Storage {
 
             if let Err(e) = &head_object_result {
                 if is_if_match_failed(&if_match, e.raw_response().map(|r| r.status().as_u16())) {
-                    warn_if_match_failed(key, &if_match);
+                    debug_if_match_failed(key, &if_match, e);
                     return Err(anyhow!(S3syncError::SourceObjectModified));
                 }
             }
@@ -859,7 +859,7 @@ impl StorageTrait for S3Storage {
 
         if let Err(e) = &result {
             if is_if_match_failed(&if_match, e.raw_response().map(|r| r.status().as_u16())) {
-                warn_if_match_failed(key, &if_match);
+                debug_if_match_failed(key, &if_match, e);
                 return Err(anyhow!(S3syncError::SourceObjectModified));
             }
         }
@@ -1785,11 +1785,15 @@ fn is_if_match_failed(if_match: &Option<String>, status: Option<u16>) -> bool {
     if_match.is_some() && status == Some(412)
 }
 
-fn warn_if_match_failed(key: &str, if_match: &Option<String>) {
-    warn!(
+// The syncer warns about the skipped object, so this is only logged at debug level.
+fn debug_if_match_failed(key: &str, if_match: &Option<String>, e: &impl std::fmt::Display) {
+    debug!(
         key = key,
         if_match = if_match,
-        "the source object has been modified during the transfer (if-match failed)."
+        error = e.to_string(),
+        "the source object has been modified during the transfer (if-match failed). \
+         if the source storage always rejects If-Match on ranged requests, \
+         use --disable-multipart-source-if-match."
     );
 }
 

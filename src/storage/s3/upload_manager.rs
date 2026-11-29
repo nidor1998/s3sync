@@ -1156,7 +1156,7 @@ impl UploadManager {
                         .send()
                         .await
                         .map_err(|e| {
-                            map_upload_part_copy_error(&target_key, pinned_to_first_chunk, e)
+                            map_upload_part_copy_error(&source_key, pinned_to_first_chunk, e)
                         })?;
 
                     debug!(
@@ -1679,7 +1679,7 @@ impl UploadManager {
                         .send()
                         .await
                         .map_err(|e| {
-                            map_upload_part_copy_error(&target_key, pinned_to_first_chunk, e)
+                            map_upload_part_copy_error(&source_key, pinned_to_first_chunk, e)
                         })?;
 
                     debug!(
@@ -2417,20 +2417,22 @@ impl UploadManager {
     }
 }
 
-// The MD5 digest is used for the Content-MD5 header, the ETag verification and the MD5 additional checksum.
-// Server-side copy does not read the body, so there is nothing to digest.
 // A 412 to a part copy pinned to the ETag of the first chunk means that the source object was
 // modified during the transfer. The object is skipped and synced on the next run, like any other
-// modification detected during the transfer.
+// modification detected during the transfer. The syncer warns about the skipped object, so this is
+// only logged at debug level.
 fn map_upload_part_copy_error(
-    key: &str,
+    source_key: &str,
     pinned_to_first_chunk: bool,
     e: SdkError<UploadPartCopyError, HttpResponse>,
 ) -> anyhow::Error {
     if pinned_to_first_chunk && e.raw_response().map(|r| r.status().as_u16()) == Some(412) {
-        warn!(
-            key = key,
-            "the source object has been modified during the transfer (copy-source-if-match failed)."
+        debug!(
+            source_key = source_key,
+            error = e.to_string(),
+            "the source object has been modified during the transfer (copy-source-if-match failed). \
+             if the source storage always rejects x-amz-copy-source-if-match, \
+             use --disable-multipart-source-if-match."
         );
         return anyhow!(S3syncError::SourceObjectModified);
     }
@@ -2438,6 +2440,8 @@ fn map_upload_part_copy_error(
     anyhow!(e)
 }
 
+// The MD5 digest is used for the Content-MD5 header, the ETag verification and the MD5 additional checksum.
+// Server-side copy does not read the body, so there is nothing to digest.
 fn need_md5_digest(
     server_side_copy: bool,
     express_onezone_storage: bool,

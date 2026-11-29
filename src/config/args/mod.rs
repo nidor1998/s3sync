@@ -904,7 +904,10 @@ This is for like an optimistic lock."#)]
 By default, the ranged GetObject requests for parts 2..N (and the UploadPartCopy requests with
 --server-side-copy) are sent with If-Match (x-amz-copy-source-if-match) of the first chunk's ETag, so
 an object overwritten during the transfer is not spliced from two objects.
-Use this option for S3-compatible storages that do not support If-Match on ranged requests."#)]
+A 412 (Precondition Failed) to these requests is treated as a modification of the source object, and
+the object is skipped with a warning. Use this option for S3-compatible storages that do not support
+If-Match on ranged requests (for example, storages that return weak ETags); otherwise, every object
+transferred with multipart is skipped on every run."#)]
     disable_multipart_source_if_match: bool,
 
     #[arg(long, env, conflicts_with_all = ["enable_versioning", "point_in_time", "if_match"], default_value_t = DEFAULT_IF_NONE_MATCH, help_heading = "Advanced", long_help=r#"Uploads the object only if the object key name does not already exist in the specified bucket.
