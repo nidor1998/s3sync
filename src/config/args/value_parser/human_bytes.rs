@@ -13,6 +13,12 @@ const OVER_MAX_BANDWIDTH: &str = "must be smaller than or equal to 100GiB";
 const MIN_BANDWIDTH: u128 = 1024 * 1024;
 const MAX_BANDWIDTH: u128 = 100 * 1024 * 1024 * 1024;
 
+const OVER_U64_MAX_VALUE: &str = "must be smaller than or equal to 18446744073709551615 bytes";
+
+fn to_u64(byte: Byte) -> Result<u64, String> {
+    u64::try_from(byte.as_u128()).map_err(|_| OVER_U64_MAX_VALUE.to_string())
+}
+
 pub fn check_human_bytes(value: &str) -> Result<String, String> {
     let result = Byte::from_str(value).map_err(|e| e.to_string())?;
 
@@ -40,7 +46,7 @@ pub fn parse_human_bytes(value: &str) -> Result<u64, String> {
     check_human_bytes(value)?;
 
     let result = Byte::from_str(value).map_err(|e| e.to_string())?;
-    Ok(result.as_u128().try_into().unwrap())
+    to_u64(result)
 }
 
 #[allow(dead_code)]
@@ -53,7 +59,7 @@ pub fn parse_human_bytes_without_low_limit(value: &str) -> Result<u64, String> {
 
 pub fn check_human_bytes_without_limit(value: &str) -> Result<String, String> {
     let result = Byte::from_str(value).map_err(|e| e.to_string())?;
-    TryInto::<u64>::try_into(result.as_u128()).unwrap();
+    to_u64(result)?;
 
     Ok(value.to_string())
 }
@@ -62,7 +68,7 @@ pub fn parse_human_bytes_without_limit(value: &str) -> Result<u64, String> {
     check_human_bytes_without_limit(value)?;
 
     let result = Byte::from_str(value).map_err(|e| e.to_string())?;
-    Ok(result.as_u128().try_into().unwrap())
+    to_u64(result)
 }
 
 pub fn check_human_bandwidth(value: &str) -> Result<String, String> {
@@ -82,7 +88,7 @@ pub fn parse_human_bandwidth(value: &str) -> Result<u64, String> {
     check_human_bandwidth(value)?;
 
     let result = Byte::from_str(value).map_err(|e| e.to_string())?;
-    Ok(result.as_u128().try_into().unwrap())
+    to_u64(result)
 }
 
 #[cfg(test)]
@@ -148,6 +154,42 @@ mod tests {
 
         let result = check_human_bytes_without_limit("5Zib");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn check_over_u64_value_without_limit() {
+        init_dummy_tracing_subscriber();
+
+        // 15EiB fits in u64, 16EiB (= 2^64) and above do not.
+        assert_eq!(
+            parse_human_bytes_without_limit("15EiB").unwrap(),
+            15 * 1024 * 1024 * 1024 * 1024 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_human_bytes_without_limit(&u64::MAX.to_string()).unwrap(),
+            u64::MAX
+        );
+
+        // Rejected with an error, never a panic (byte-unit itself rejects them unless its u128
+        // feature is enabled, and then to_u64() does).
+        for value in ["16EiB", "17EiB", "18446744073709551616", "1ZiB"] {
+            assert!(
+                check_human_bytes_without_limit(value).is_err(),
+                "value = {value}"
+            );
+            assert!(
+                parse_human_bytes_without_limit(value).is_err(),
+                "value = {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn to_u64_test() {
+        init_dummy_tracing_subscriber();
+
+        assert_eq!(to_u64(Byte::from_u64(0)).unwrap(), 0);
+        assert_eq!(to_u64(Byte::from_u64(u64::MAX)).unwrap(), u64::MAX);
     }
 
     #[test]

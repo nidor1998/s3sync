@@ -22,6 +22,7 @@ use crate::types::{
 use crate::{Config, types};
 
 const FILTER_NAME: &str = "ChecksumDiffDetector";
+const SIZE_MISMATCH_MESSAGE: &str = "Checksums are same but sizes are different.";
 pub struct ChecksumDiffDetector {
     config: Config,
     source: Storage,
@@ -159,6 +160,7 @@ impl ChecksumDiffDetector {
             head_target_object_output,
             checksum_algorithm.clone(),
         );
+        let resolved_checksum_algorithm = checksum_algorithm.clone();
         let checksum_algorithm = checksum_algorithm.unwrap().to_string();
 
         let sync_by_mtime = self
@@ -241,6 +243,27 @@ impl ChecksumDiffDetector {
         let size_differs = head_source_object_output.content_length().unwrap()
             != head_target_object_output.content_length().unwrap();
         if source_checksum == target_checksum && size_differs {
+            let mut event_data = EventData::new(EventType::SYNC_WARNING);
+            event_data.key = Some(key.to_string());
+            // skipcq: RS-W1070
+            event_data.checksum_algorithm = resolved_checksum_algorithm;
+            // skipcq: RS-W1070
+            event_data.source_checksum = source_checksum.clone();
+            // skipcq: RS-W1070
+            event_data.target_checksum = target_checksum.clone();
+            // skipcq: RS-W1070
+            event_data.source_version_id = source_version_id.clone();
+            // skipcq: RS-W1070
+            event_data.target_version_id = head_target_object_output
+                .version_id()
+                .map(|v| v.to_string());
+            event_data.source_last_modified = head_source_object_output.last_modified;
+            event_data.target_last_modified = head_target_object_output.last_modified;
+            event_data.source_size = head_source_object_output.content_length().map(|v| v as u64);
+            event_data.target_size = head_target_object_output.content_length().map(|v| v as u64);
+            event_data.message = Some(SIZE_MISMATCH_MESSAGE.to_string());
+            self.config.event_manager.trigger_event(event_data).await;
+
             warn!(
                 name = FILTER_NAME,
                 checksum_algorithm = checksum_algorithm,
@@ -253,16 +276,44 @@ impl ChecksumDiffDetector {
                 key = key,
                 source_version_id = source_version_id.clone().unwrap_or_default(),
                 target_version_id = head_target_object_output.version_id().unwrap_or_default(),
-                "Checksums are same but sizes are different."
+                "{}",
+                SIZE_MISMATCH_MESSAGE
             );
 
             self.target
                 .send_stats(SyncWarning { key: key.clone() })
                 .await;
             self.target.set_warning();
+
+            if self.config.report_sync_status {
+                info!(
+                    name = SYNC_REPORT_RECORD_NAME,
+                    type = SYNC_REPORT_CHECKSUM_TYPE,
+                    status = SYNC_STATUS_MISMATCH,
+                    key = key,
+                    checksum_algorithm = checksum_algorithm,
+                    source_checksum = source_checksum.clone().unwrap_or_default(),
+                    target_checksum = target_checksum.clone().unwrap_or_default(),
+                    source_version_id = source_version_id.clone().unwrap_or_default(),
+                    target_version_id = head_target_object_output.version_id().unwrap_or_default(),
+                    source_last_modified = source_last_modified,
+                    target_last_modified = target_last_modified,
+                    source_size = head_source_object_output.content_length().unwrap(),
+                    target_size = head_target_object_output.content_length().unwrap(),
+                    "{}",
+                    SIZE_MISMATCH_MESSAGE
+                );
+
+                self.sync_stats_report
+                    .lock()
+                    .unwrap()
+                    .increment_checksum_mismatch();
+            }
+
+            return Ok(true);
         }
 
-        if source_checksum == target_checksum && !size_differs {
+        if source_checksum == target_checksum {
             let mut event_data = EventData::new(EventType::SYNC_FILTERED);
             event_data.key = Some(key.to_string());
             // skipcq: RS-W1070
@@ -550,6 +601,26 @@ impl ChecksumDiffDetector {
                 .await;
             self.target.set_warning();
 
+            let mut event_data = EventData::new(EventType::SYNC_WARNING);
+            event_data.key = Some(key.to_string());
+            // skipcq: RS-W1070
+            event_data.checksum_algorithm = checksum_algorithm.clone();
+            // skipcq: RS-W1070
+            event_data.source_checksum = Some(source_checksum.clone());
+            // skipcq: RS-W1070
+            event_data.target_checksum = target_checksum.clone();
+            event_data.source_version_id = None;
+            // skipcq: RS-W1070
+            event_data.target_version_id = head_target_object_output
+                .version_id()
+                .map(|v| v.to_string());
+            event_data.source_last_modified = head_source_object_output.last_modified;
+            event_data.target_last_modified = head_target_object_output.last_modified;
+            event_data.source_size = head_source_object_output.content_length().map(|v| v as u64);
+            event_data.target_size = head_target_object_output.content_length().map(|v| v as u64);
+            event_data.message = Some(SIZE_MISMATCH_MESSAGE.to_string());
+            self.config.event_manager.trigger_event(event_data).await;
+
             warn!(
                 name = FILTER_NAME,
                 checksum_algorithm = checksum_algorithm.as_ref().unwrap().to_string(),
@@ -560,11 +631,39 @@ impl ChecksumDiffDetector {
                 source_size = head_source_object_output.content_length().unwrap(),
                 target_size = head_target_object_output.content_length().unwrap(),
                 key = key,
-                "Checksums are same but sizes are different."
+                "{}",
+                SIZE_MISMATCH_MESSAGE
             );
+
+            if self.config.report_sync_status {
+                info!(
+                    name = SYNC_REPORT_RECORD_NAME,
+                    type = SYNC_REPORT_CHECKSUM_TYPE,
+                    status = SYNC_STATUS_MISMATCH,
+                    key = key,
+                    checksum_algorithm = checksum_algorithm.as_ref().unwrap().to_string(),
+                    source_checksum = source_checksum.clone(),
+                    target_checksum = target_checksum.clone().unwrap_or_default(),
+                    source_version_id = "",
+                    target_version_id = head_target_object_output.version_id().unwrap_or_default(),
+                    source_last_modified = source_last_modified,
+                    target_last_modified = target_last_modified,
+                    source_size = head_source_object_output.content_length().unwrap(),
+                    target_size = head_target_object_output.content_length().unwrap(),
+                    "{}",
+                    SIZE_MISMATCH_MESSAGE
+                );
+
+                self.sync_stats_report
+                    .lock()
+                    .unwrap()
+                    .increment_checksum_mismatch();
+            }
+
+            return Ok(true);
         }
 
-        if checksums_match && !size_differs {
+        if checksums_match {
             let mut event_data = EventData::new(EventType::SYNC_FILTERED);
             event_data.key = Some(key.to_string());
             // skipcq: RS-W1070
@@ -849,6 +948,26 @@ impl ChecksumDiffDetector {
             != head_target_object_output.content_length().unwrap();
         let checksums_match = source_checksum.as_ref().unwrap().as_str() == target_checksum;
         if checksums_match && size_differs {
+            let mut event_data = EventData::new(EventType::SYNC_WARNING);
+            event_data.key = Some(key.to_string());
+            // skipcq: RS-W1070
+            event_data.checksum_algorithm = checksum_algorithm.clone();
+            // skipcq: RS-W1070
+            event_data.source_checksum = source_checksum.clone();
+            event_data.target_checksum = Some(target_checksum.clone());
+            // skipcq: RS-W1070
+            event_data.source_version_id = source_version_id.clone();
+            // skipcq: RS-W1070
+            event_data.target_version_id = head_target_object_output
+                .version_id()
+                .map(|v| v.to_string());
+            event_data.source_last_modified = head_source_object_output.last_modified;
+            event_data.target_last_modified = head_target_object_output.last_modified;
+            event_data.source_size = head_source_object_output.content_length().map(|v| v as u64);
+            event_data.target_size = head_target_object_output.content_length().map(|v| v as u64);
+            event_data.message = Some(SIZE_MISMATCH_MESSAGE.to_string());
+            self.config.event_manager.trigger_event(event_data).await;
+
             warn!(
                 name = FILTER_NAME,
                 checksum_algorithm = checksum_algorithm.as_ref().unwrap().to_string(),
@@ -860,16 +979,44 @@ impl ChecksumDiffDetector {
                 target_size = head_target_object_output.content_length().unwrap(),
                 key = key,
                 source_version_id = source_version_id.clone().unwrap_or_default(),
-                "Checksums are same but sizes are different."
+                "{}",
+                SIZE_MISMATCH_MESSAGE
             );
 
             self.target
                 .send_stats(SyncWarning { key: key.clone() })
                 .await;
             self.target.set_warning();
+
+            if self.config.report_sync_status {
+                info!(
+                    name = SYNC_REPORT_RECORD_NAME,
+                    type = SYNC_REPORT_CHECKSUM_TYPE,
+                    status = SYNC_STATUS_MISMATCH,
+                    key = key,
+                    checksum_algorithm = checksum_algorithm.as_ref().unwrap().to_string(),
+                    source_checksum = source_checksum.clone().unwrap_or_default(),
+                    target_checksum = target_checksum.clone(),
+                    source_version_id = source_version_id.clone().unwrap_or_default(),
+                    target_version_id = head_target_object_output.version_id().unwrap_or_default(),
+                    source_last_modified = source_last_modified,
+                    target_last_modified = target_last_modified,
+                    source_size = head_source_object_output.content_length().unwrap(),
+                    target_size = head_target_object_output.content_length().unwrap(),
+                    "{}",
+                    SIZE_MISMATCH_MESSAGE
+                );
+
+                self.sync_stats_report
+                    .lock()
+                    .unwrap()
+                    .increment_checksum_mismatch();
+            }
+
+            return Ok(true);
         }
 
-        if checksums_match && !size_differs {
+        if checksums_match {
             let mut event_data = EventData::new(EventType::SYNC_FILTERED);
             event_data.key = Some(key.to_string());
             // skipcq: RS-W1070
@@ -1484,6 +1631,545 @@ mod tests {
                 .unwrap()
         );
         assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // Wraps a storage and adds a CRC64NVME checksum to head_object(), so that a local source
+    // behaves like an S3 source with an additional checksum.
+    #[derive(Clone)]
+    struct ChecksumHeadStorage {
+        inner: Arc<Storage>,
+        checksum: String,
+    }
+
+    #[async_trait]
+    impl crate::storage::StorageTrait for ChecksumHeadStorage {
+        fn is_local_storage(&self) -> bool {
+            false
+        }
+        fn is_express_onezone_storage(&self) -> bool {
+            self.inner.is_express_onezone_storage()
+        }
+        async fn list_objects(
+            &self,
+            sender: &async_channel::Sender<S3syncObject>,
+            max_keys: i32,
+            warn_as_error: bool,
+            sync_with_delete: bool,
+        ) -> anyhow::Result<()> {
+            self.inner
+                .list_objects(sender, max_keys, warn_as_error, sync_with_delete)
+                .await
+        }
+        async fn list_object_versions(
+            &self,
+            sender: &async_channel::Sender<S3syncObject>,
+            max_keys: i32,
+            warn_as_error: bool,
+        ) -> anyhow::Result<()> {
+            self.inner
+                .list_object_versions(sender, max_keys, warn_as_error)
+                .await
+        }
+        async fn list_object_annotations(
+            &self,
+            key: &str,
+            version_id: Option<String>,
+            max_annotation_results: i32,
+        ) -> anyhow::Result<types::AnnotationMap> {
+            self.inner
+                .list_object_annotations(key, version_id, max_annotation_results)
+                .await
+        }
+        async fn get_object(
+            &self,
+            key: &str,
+            version_id: Option<String>,
+            checksum_mode: Option<ChecksumMode>,
+            range: Option<String>,
+            sse_c: Option<String>,
+            sse_c_key: types::SseCustomerKey,
+            sse_c_key_md5: Option<String>,
+            if_match: Option<String>,
+        ) -> anyhow::Result<aws_sdk_s3::operation::get_object::GetObjectOutput> {
+            self.inner
+                .get_object(
+                    key,
+                    version_id,
+                    checksum_mode,
+                    range,
+                    sse_c,
+                    sse_c_key,
+                    sse_c_key_md5,
+                    if_match,
+                )
+                .await
+        }
+        async fn get_object_versions(
+            &self,
+            key: &str,
+            max_keys: i32,
+        ) -> anyhow::Result<Vec<aws_sdk_s3::types::ObjectVersion>> {
+            self.inner.get_object_versions(key, max_keys).await
+        }
+        async fn get_object_tagging(
+            &self,
+            key: &str,
+            version_id: Option<String>,
+        ) -> anyhow::Result<aws_sdk_s3::operation::get_object_tagging::GetObjectTaggingOutput>
+        {
+            self.inner.get_object_tagging(key, version_id).await
+        }
+        async fn head_object(
+            &self,
+            key: &str,
+            version_id: Option<String>,
+            checksum_mode: Option<ChecksumMode>,
+            range: Option<String>,
+            sse_c: Option<String>,
+            sse_c_key: types::SseCustomerKey,
+            sse_c_key_md5: Option<String>,
+        ) -> anyhow::Result<HeadObjectOutput> {
+            let output = self
+                .inner
+                .head_object(
+                    key,
+                    version_id,
+                    checksum_mode,
+                    range,
+                    sse_c,
+                    sse_c_key,
+                    sse_c_key_md5,
+                )
+                .await?;
+            Ok(HeadObjectOutput::builder()
+                .set_content_length(output.content_length())
+                .set_last_modified(output.last_modified().cloned())
+                .set_e_tag(output.e_tag().map(|v| v.to_string()))
+                .checksum_crc64_nvme(&self.checksum)
+                .build())
+        }
+        async fn head_object_first_part(
+            &self,
+            key: &str,
+            version_id: Option<String>,
+            checksum_mode: Option<ChecksumMode>,
+            sse_c: Option<String>,
+            sse_c_key: types::SseCustomerKey,
+            sse_c_key_md5: Option<String>,
+        ) -> anyhow::Result<HeadObjectOutput> {
+            self.inner
+                .head_object_first_part(
+                    key,
+                    version_id,
+                    checksum_mode,
+                    sse_c,
+                    sse_c_key,
+                    sse_c_key_md5,
+                )
+                .await
+        }
+        async fn get_object_parts(
+            &self,
+            key: &str,
+            version_id: Option<String>,
+            sse_c: Option<String>,
+            sse_c_key: types::SseCustomerKey,
+            sse_c_key_md5: Option<String>,
+        ) -> anyhow::Result<Vec<aws_sdk_s3::types::ObjectPart>> {
+            self.inner
+                .get_object_parts(key, version_id, sse_c, sse_c_key, sse_c_key_md5)
+                .await
+        }
+        async fn get_object_parts_attributes(
+            &self,
+            key: &str,
+            version_id: Option<String>,
+            max_parts: i32,
+            sse_c: Option<String>,
+            sse_c_key: types::SseCustomerKey,
+            sse_c_key_md5: Option<String>,
+        ) -> anyhow::Result<Vec<aws_sdk_s3::types::ObjectPart>> {
+            self.inner
+                .get_object_parts_attributes(
+                    key,
+                    version_id,
+                    max_parts,
+                    sse_c,
+                    sse_c_key,
+                    sse_c_key_md5,
+                )
+                .await
+        }
+        async fn get_object_annotation(
+            &self,
+            key: &str,
+            version_id: Option<String>,
+            annotation_name: &str,
+            checksum_mode: Option<ChecksumMode>,
+        ) -> anyhow::Result<aws_sdk_s3::operation::get_object_annotation::GetObjectAnnotationOutput>
+        {
+            self.inner
+                .get_object_annotation(key, version_id, annotation_name, checksum_mode)
+                .await
+        }
+        async fn put_object(
+            &self,
+            key: &str,
+            source: Storage,
+            source_size: u64,
+            source_additional_checksum: Option<String>,
+            get_object_output_first_chunk: aws_sdk_s3::operation::get_object::GetObjectOutput,
+            tagging: Option<String>,
+            object_checksum: Option<types::ObjectChecksum>,
+            if_match: Option<String>,
+            if_none_match: Option<String>,
+            copy_source_if_match: Option<String>,
+        ) -> anyhow::Result<aws_sdk_s3::operation::put_object::PutObjectOutput> {
+            self.inner
+                .put_object(
+                    key,
+                    source,
+                    source_size,
+                    source_additional_checksum,
+                    get_object_output_first_chunk,
+                    tagging,
+                    object_checksum,
+                    if_match,
+                    if_none_match,
+                    copy_source_if_match,
+                )
+                .await
+        }
+        async fn put_object_tagging(
+            &self,
+            key: &str,
+            version_id: Option<String>,
+            tagging: aws_sdk_s3::types::Tagging,
+        ) -> anyhow::Result<aws_sdk_s3::operation::put_object_tagging::PutObjectTaggingOutput>
+        {
+            self.inner
+                .put_object_tagging(key, version_id, tagging)
+                .await
+        }
+        async fn delete_object(
+            &self,
+            key: &str,
+            version_id: Option<String>,
+            if_match: Option<String>,
+        ) -> anyhow::Result<aws_sdk_s3::operation::delete_object::DeleteObjectOutput> {
+            self.inner.delete_object(key, version_id, if_match).await
+        }
+        async fn delete_object_tagging(
+            &self,
+            key: &str,
+            version_id: Option<String>,
+        ) -> anyhow::Result<aws_sdk_s3::operation::delete_object_tagging::DeleteObjectTaggingOutput>
+        {
+            self.inner.delete_object_tagging(key, version_id).await
+        }
+        async fn delete_object_annotation(
+            &self,
+            key: &str,
+            target_version_id: Option<String>,
+            annotation_name: &str,
+        ) -> anyhow::Result<
+            aws_sdk_s3::operation::delete_object_annotation::DeleteObjectAnnotationOutput,
+        > {
+            self.inner
+                .delete_object_annotation(key, target_version_id, annotation_name)
+                .await
+        }
+        async fn copy_object_annotation(
+            &self,
+            key: &str,
+            target_version_id: Option<String>,
+            annotation_name: &str,
+            source_annotation: aws_sdk_s3::operation::get_object_annotation::GetObjectAnnotationOutput,
+        ) -> anyhow::Result<aws_sdk_s3::operation::put_object_annotation::PutObjectAnnotationOutput>
+        {
+            self.inner
+                .copy_object_annotation(key, target_version_id, annotation_name, source_annotation)
+                .await
+        }
+        async fn is_versioning_enabled(&self) -> anyhow::Result<bool> {
+            self.inner.is_versioning_enabled().await
+        }
+        fn get_client(&self) -> Option<Arc<aws_sdk_s3::Client>> {
+            self.inner.get_client()
+        }
+        fn get_stats_sender(&self) -> async_channel::Sender<types::SyncStatistics> {
+            self.inner.get_stats_sender()
+        }
+        async fn send_stats(&self, stats: types::SyncStatistics) {
+            self.inner.send_stats(stats).await
+        }
+        fn get_local_path(&self) -> std::path::PathBuf {
+            self.inner.get_local_path()
+        }
+        fn get_rate_limit_bandwidth(&self) -> Option<Arc<leaky_bucket::RateLimiter>> {
+            self.inner.get_rate_limit_bandwidth()
+        }
+        fn generate_copy_source_key(&self, key: &str, version_id: Option<String>) -> String {
+            self.inner.generate_copy_source_key(key, version_id)
+        }
+        fn set_warning(&self) {
+            self.inner.set_warning()
+        }
+    }
+
+    type RecordedEvents = Arc<Mutex<Vec<(EventType, Option<String>, Option<ChecksumAlgorithm>)>>>;
+
+    // Records the type, message and checksum algorithm of every event.
+    #[derive(Clone, Default)]
+    struct RecordingEventCallback {
+        events: RecordedEvents,
+    }
+
+    #[async_trait]
+    impl crate::types::event_callback::EventCallback for RecordingEventCallback {
+        async fn on_event(&mut self, event_data: EventData) {
+            self.events.lock().unwrap().push((
+                event_data.event_type,
+                event_data.message,
+                event_data.checksum_algorithm,
+            ));
+        }
+    }
+
+    struct SizeMismatchTestContext {
+        diff_detector: ChecksumDiffDetector,
+        has_warning: Arc<AtomicBool>,
+        events: RecordedEvents,
+    }
+
+    impl SizeMismatchTestContext {
+        fn has_size_mismatch_warning_event(&self) -> bool {
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(event_type, message, checksum_algorithm)| {
+                    *event_type == EventType::SYNC_WARNING
+                        && message.as_deref() == Some(SIZE_MISMATCH_MESSAGE)
+                        && *checksum_algorithm == Some(ChecksumAlgorithm::Crc64Nvme)
+                })
+        }
+
+        fn has_event(&self, expected: EventType) -> bool {
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(event_type, _, _)| *event_type == expected)
+        }
+    }
+
+    // The source is wrapped so that head_object() returns TEST_OBJECT_CHECKSUM, like an S3 source.
+    // The target is local storage, and the target head_object output is given by each test.
+    async fn create_size_mismatch_test_context() -> SizeMismatchTestContext {
+        create_size_mismatch_test_context_with_check_option("--check-additional-checksum").await
+    }
+
+    async fn create_size_mismatch_test_context_with_check_option(
+        check_option: &str,
+    ) -> SizeMismatchTestContext {
+        let args = vec![
+            "s3sync",
+            "--allow-both-local-storage",
+            check_option,
+            "CRC64NVME",
+            "--report-sync-status",
+            "./test_data/source/dir1/",
+            "./test_data/target/dir1/",
+        ];
+        let mut config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        config.additional_checksum_algorithm = Some(ChecksumAlgorithm::Crc64Nvme);
+        let callback = RecordingEventCallback::default();
+        let events = callback.events.clone();
+        config
+            .event_manager
+            .register_callback(EventType::ALL_EVENTS, callback, false);
+
+        let cancellation_token = create_pipeline_cancellation_token();
+        let (stats_sender, _) = async_channel::unbounded();
+        let has_warning = Arc::new(AtomicBool::new(false));
+
+        let StoragePair { target, source } = create_storage_pair(
+            config.clone(),
+            cancellation_token.clone(),
+            stats_sender,
+            has_warning.clone(),
+        )
+        .await;
+
+        let source: Storage = Box::new(ChecksumHeadStorage {
+            inner: Arc::new(source),
+            checksum: TEST_OBJECT_CHECKSUM.to_string(),
+        });
+
+        SizeMismatchTestContext {
+            diff_detector: ChecksumDiffDetector {
+                config,
+                source,
+                target,
+                sync_stats_report: Arc::new(Mutex::new(SyncStatsReport::default())),
+                cancellation_token: create_pipeline_cancellation_token(),
+            },
+            has_warning,
+            events,
+        }
+    }
+
+    fn build_target_head_object_output(content_length: i64) -> HeadObjectOutput {
+        head_object::builders::HeadObjectOutputBuilder::default()
+            .set_content_length(Some(content_length))
+            .last_modified(DateTime::from_secs(1))
+            .e_tag("e_tag")
+            .checksum_crc64_nvme(TEST_OBJECT_CHECKSUM)
+            .build()
+    }
+
+    fn assert_size_mismatch_reported(context: &SizeMismatchTestContext) {
+        assert!(
+            context
+                .has_warning
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert!(context.has_size_mismatch_warning_event());
+        assert!(!context.has_event(EventType::SYNC_FILTERED));
+
+        // With --report-sync-status, a size mismatch is reported as a mismatch, like the ETag detector does.
+        let report = context.diff_detector.sync_stats_report.lock().unwrap();
+        assert_eq!(report.checksum_mismatch, 1);
+        assert_eq!(report.checksum_matches, 0);
+    }
+
+    fn assert_checksums_match_reported(context: &SizeMismatchTestContext) {
+        assert!(
+            !context
+                .has_warning
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert!(!context.has_size_mismatch_warning_event());
+        assert!(context.has_event(EventType::SYNC_FILTERED));
+
+        let report = context.diff_detector.sync_stats_report.lock().unwrap();
+        assert_eq!(report.checksum_mismatch, 0);
+        assert_eq!(report.checksum_matches, 1);
+    }
+
+    #[tokio::test]
+    async fn are_different_checksums_same_checksum_same_size() {
+        init_dummy_tracing_subscriber();
+
+        let context = create_size_mismatch_test_context().await;
+
+        assert!(
+            !context
+                .diff_detector
+                .are_different_checksums("6byte.dat", None, &build_target_head_object_output(6))
+                .await
+                .unwrap()
+        );
+        assert_checksums_match_reported(&context);
+    }
+
+    #[tokio::test]
+    async fn are_different_checksums_same_checksum_different_size() {
+        init_dummy_tracing_subscriber();
+
+        let context = create_size_mismatch_test_context().await;
+
+        // Different sizes always mean different content, even if the checksums match.
+        assert!(
+            context
+                .diff_detector
+                .are_different_checksums("6byte.dat", None, &build_target_head_object_output(5))
+                .await
+                .unwrap()
+        );
+        assert_size_mismatch_reported(&context);
+    }
+
+    #[tokio::test]
+    async fn are_different_checksums_same_checksum_different_size_mtime_mode() {
+        init_dummy_tracing_subscriber();
+
+        // The SYNC_WARNING event must carry the algorithm from --check-mtime-and-additional-checksum.
+        let context = create_size_mismatch_test_context_with_check_option(
+            "--check-mtime-and-additional-checksum",
+        )
+        .await;
+
+        assert!(
+            context
+                .diff_detector
+                .are_different_checksums("6byte.dat", None, &build_target_head_object_output(5))
+                .await
+                .unwrap()
+        );
+        assert_size_mismatch_reported(&context);
+    }
+
+    #[tokio::test]
+    async fn is_target_local_checksum_same_checksum_same_size() {
+        init_dummy_tracing_subscriber();
+
+        let context = create_size_mismatch_test_context().await;
+
+        assert!(
+            !context
+                .diff_detector
+                .is_target_local_checksum_different_from_source_s3(
+                    "6byte.dat",
+                    None,
+                    &build_target_head_object_output(6),
+                )
+                .await
+                .unwrap()
+        );
+        assert_checksums_match_reported(&context);
+    }
+
+    #[tokio::test]
+    async fn is_target_local_checksum_same_checksum_different_size() {
+        init_dummy_tracing_subscriber();
+
+        let context = create_size_mismatch_test_context().await;
+
+        // Different sizes always mean different content, even if the checksums match.
+        assert!(
+            context
+                .diff_detector
+                .is_target_local_checksum_different_from_source_s3(
+                    "6byte.dat",
+                    None,
+                    &build_target_head_object_output(5),
+                )
+                .await
+                .unwrap()
+        );
+        assert_size_mismatch_reported(&context);
+    }
+
+    #[tokio::test]
+    async fn is_source_local_checksum_same_checksum_different_size_report() {
+        init_dummy_tracing_subscriber();
+
+        // The local -> S3 path computes the source checksum from the local file itself.
+        let context = create_size_mismatch_test_context().await;
+
+        assert!(
+            context
+                .diff_detector
+                .is_source_local_checksum_different_from_target_s3(
+                    "6byte.dat",
+                    &build_target_head_object_output(5),
+                )
+                .await
+                .unwrap()
+        );
+        assert_size_mismatch_reported(&context);
     }
 
     fn init_dummy_tracing_subscriber() {
