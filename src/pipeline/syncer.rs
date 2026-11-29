@@ -1358,9 +1358,9 @@ impl ObjectSyncer {
     }
 
     async fn handle_put_object_error(&self, key: &str, e: Error) -> Result<()> {
-        // The modified-source branch of sync_object_with_force_retry() records the warning and
-        // emits the event, so do not record it twice.
-        if is_source_object_modified_error(&e) {
+        // The modified-source and force-retry branches of sync_object_with_force_retry() record
+        // the warning and emit the event, so do not record it twice.
+        if is_source_object_modified_error(&e) || is_force_retryable_error(&e) {
             return Err(e);
         }
 
@@ -1451,6 +1451,7 @@ impl ObjectSyncer {
                 sse_c,
                 sse_c_key,
                 sse_c_key_md5,
+                None,
             )
             .await
             .context("pipeline::syncer::get_object() failed.")
@@ -4677,6 +4678,22 @@ mod tests {
             .await;
 
         assert!(is_source_object_modified_error(&result.unwrap_err()));
+        assert!(!has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn handle_put_object_error_force_retryable_records_no_warning() {
+        init_dummy_tracing_subscriber();
+
+        let (syncer, has_warning) = create_object_syncer_for_put_object_error_test(false).await;
+
+        // The force-retry branch of sync_object_with_force_retry() records the warning, so it
+        // must not be recorded here as well.
+        let result = syncer
+            .handle_put_object_error("key", anyhow!(S3syncError::DownloadForceRetryableError))
+            .await;
+
+        assert!(is_force_retryable_error(&result.unwrap_err()));
         assert!(!has_warning.load(std::sync::atomic::Ordering::SeqCst));
     }
 

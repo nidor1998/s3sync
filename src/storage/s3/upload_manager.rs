@@ -2,17 +2,20 @@ use crate::types::datetime::{Rfc3339Ext, to_time_millis};
 use anyhow::{Context, Result, anyhow};
 use async_channel::Sender;
 use aws_sdk_s3::Client;
+use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::abort_multipart_upload::AbortMultipartUploadOutput;
 use aws_sdk_s3::operation::complete_multipart_upload::CompleteMultipartUploadOutput;
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
 use aws_sdk_s3::operation::put_object::PutObjectOutput;
 use aws_sdk_s3::operation::put_object::builders::PutObjectOutputBuilder;
+use aws_sdk_s3::operation::upload_part_copy::UploadPartCopyError;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::primitives::{DateTime, DateTimeFormat};
 use aws_sdk_s3::types::{
     ChecksumAlgorithm, ChecksumType, CompletedMultipartUpload, CompletedPart, MetadataDirective,
     ObjectPart, RequestPayer, ServerSideEncryption, StorageClass, TaggingDirective,
 };
+use aws_smithy_runtime_api::http::Response as HttpResponse;
 use aws_smithy_types_convert::date_time::DateTimeExt;
 use base64::{Engine as _, engine::general_purpose};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -775,6 +778,19 @@ impl UploadManager {
         let shared_source_version_id = get_object_output_first_chunk
             .version_id()
             .map(|v| v.to_string());
+        // Parts 2..N are read only from the source object that the first chunk was read from.
+        // Otherwise, an object overwritten during the transfer would be spliced from two objects.
+        // A version ID alone does not pin it, because the "null" version of a versioning-suspended
+        // bucket is overwritten in place. So the ETag is required even with a version ID.
+        // With --server-side-copy, the part copies are pinned the same way, unless
+        // --copy-source-if-match already pins them to the listed ETag.
+        let shared_source_e_tag = if self.config.disable_multipart_source_if_match {
+            None
+        } else {
+            get_object_output_first_chunk
+                .e_tag()
+                .map(|e_tag| e_tag.to_string())
+        };
         let shared_multipart_etags = Arc::new(Mutex::new(Vec::new()));
         let shared_upload_parts = Arc::new(Mutex::new(Vec::new()));
         let shared_total_upload_size = Arc::new(Mutex::new(Vec::new()));
@@ -805,8 +821,16 @@ impl UploadManager {
             } else {
                 "".to_string()
             };
-            let copy_source_if_match = self.copy_source_if_match.clone();
+            // A 412 to the ETag of --copy-source-if-match fails the sync as before. A 412 to the
+            // ETag of the first chunk means that the source was modified during the transfer.
+            let pinned_to_first_chunk =
+                self.copy_source_if_match.is_none() && shared_source_e_tag.is_some();
+            let copy_source_if_match = self
+                .copy_source_if_match
+                .clone()
+                .or_else(|| shared_source_e_tag.clone());
             let source_version_id = shared_source_version_id.clone();
+            let source_e_tag = shared_source_e_tag.clone();
             let source_sse_c = self.config.source_sse_c.clone();
             let source_sse_c_key = self.config.source_sse_c_key.clone();
             let source_sse_c_key_string = self.config.source_sse_c_key.clone().key.clone();
@@ -894,6 +918,7 @@ impl UploadManager {
                                 source_sse_c.clone(),
                                 source_sse_c_key,
                                 source_sse_c_key_md5.clone(),
+                                source_e_tag,
                             )
                             .await
                             .context("source.get_object() failed.")?;
@@ -1129,7 +1154,10 @@ impl UploadManager {
                         .set_sse_customer_key_md5(target_sse_c_key_md5)
                         .set_copy_source_if_match(copy_source_if_match.clone())
                         .send()
-                        .await?;
+                        .await
+                        .map_err(|e| {
+                            map_upload_part_copy_error(&source_key, pinned_to_first_chunk, e)
+                        })?;
 
                     debug!(
                         key = &target_key,
@@ -1269,6 +1297,19 @@ impl UploadManager {
         let shared_source_version_id = get_object_output_first_chunk
             .version_id()
             .map(|v| v.to_string());
+        // Parts 2..N are read only from the source object that the first chunk was read from.
+        // Otherwise, an object overwritten during the transfer would be spliced from two objects.
+        // A version ID alone does not pin it, because the "null" version of a versioning-suspended
+        // bucket is overwritten in place. So the ETag is required even with a version ID.
+        // With --server-side-copy, the part copies are pinned the same way, unless
+        // --copy-source-if-match already pins them to the listed ETag.
+        let shared_source_e_tag = if self.config.disable_multipart_source_if_match {
+            None
+        } else {
+            get_object_output_first_chunk
+                .e_tag()
+                .map(|e_tag| e_tag.to_string())
+        };
         let shared_multipart_etags = Arc::new(Mutex::new(Vec::new()));
         let shared_upload_parts = Arc::new(Mutex::new(Vec::new()));
         let shared_total_upload_size = Arc::new(Mutex::new(Vec::new()));
@@ -1300,8 +1341,16 @@ impl UploadManager {
             } else {
                 "".to_string()
             };
-            let copy_source_if_match = self.copy_source_if_match.clone();
+            // A 412 to the ETag of --copy-source-if-match fails the sync as before. A 412 to the
+            // ETag of the first chunk means that the source was modified during the transfer.
+            let pinned_to_first_chunk =
+                self.copy_source_if_match.is_none() && shared_source_e_tag.is_some();
+            let copy_source_if_match = self
+                .copy_source_if_match
+                .clone()
+                .or_else(|| shared_source_e_tag.clone());
             let source_version_id = shared_source_version_id.clone();
+            let source_e_tag = shared_source_e_tag.clone();
             let source_sse_c = self.config.source_sse_c.clone();
             let source_sse_c_key = self.config.source_sse_c_key.clone();
             let source_sse_c_key_string = self.config.source_sse_c_key.clone().key.clone();
@@ -1391,6 +1440,7 @@ impl UploadManager {
                                 source_sse_c.clone(),
                                 source_sse_c_key.clone(),
                                 source_sse_c_key_md5.clone(),
+                                source_e_tag,
                             )
                             .await
                             .context("source.get_object() failed.")?;
@@ -1627,7 +1677,10 @@ impl UploadManager {
                         .set_sse_customer_key_md5(target_sse_c_key_md5)
                         .set_copy_source_if_match(copy_source_if_match.clone())
                         .send()
-                        .await?;
+                        .await
+                        .map_err(|e| {
+                            map_upload_part_copy_error(&source_key, pinned_to_first_chunk, e)
+                        })?;
 
                     debug!(
                         key = &target_key,
@@ -2362,6 +2415,29 @@ impl UploadManager {
     fn is_auto_chunksize_enabled(&self) -> bool {
         self.config.transfer_config.auto_chunksize && self.object_parts.is_some()
     }
+}
+
+// A 412 to a part copy pinned to the ETag of the first chunk means that the source object was
+// modified during the transfer. The object is skipped and synced on the next run, like any other
+// modification detected during the transfer. The syncer warns about the skipped object, so this is
+// only logged at debug level.
+fn map_upload_part_copy_error(
+    source_key: &str,
+    pinned_to_first_chunk: bool,
+    e: SdkError<UploadPartCopyError, HttpResponse>,
+) -> anyhow::Error {
+    if pinned_to_first_chunk && e.raw_response().map(|r| r.status().as_u16()) == Some(412) {
+        debug!(
+            source_key = source_key,
+            error = e.to_string(),
+            "the source object has been modified during the transfer (copy-source-if-match failed). \
+             if the source storage always rejects x-amz-copy-source-if-match, \
+             use --disable-multipart-source-if-match."
+        );
+        return anyhow!(S3syncError::SourceObjectModified);
+    }
+
+    anyhow!(e)
 }
 
 // The MD5 digest is used for the Content-MD5 header, the ETag verification and the MD5 additional checksum.
@@ -3508,6 +3584,372 @@ mod tests {
 
         assert_source_object_modified(&error);
         assert!(!has_complete_multipart_upload(&fake_s3));
+    }
+
+    fn source_get_object_requests(fake_s3: &FakeS3) -> Vec<RecordedRequest> {
+        fake_s3
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "GET")
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_pins_part_reads_to_first_chunk_e_tag() {
+        init_dummy_tracing_subscriber();
+
+        const SOURCE_SIZE: usize = 3 * MIB5;
+        let fake_s3 = FakeS3::start_with(|request| {
+            if request.method == "GET" {
+                return respond_to_ranged_get_object(
+                    request,
+                    SOURCE_SIZE as u64,
+                    FAKE_S3_SOURCE_E_TAG,
+                );
+            }
+            respond_to_upload(request)
+        })
+        .await;
+        let config = build_fake_s3_source_and_target_config(
+            &fake_s3,
+            &[
+                "--multipart-threshold",
+                "5MiB",
+                "--multipart-chunksize",
+                "5MiB",
+            ],
+        );
+        let mut upload_manager =
+            build_fake_s3_upload_manager(config, SOURCE_SIZE as u64, None).await;
+
+        upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(vec![0u8; MIB5]),
+            )
+            .await
+            .unwrap();
+
+        // Parts 2 and 3 are read from the source object of the first chunk only.
+        let get_requests = source_get_object_requests(&fake_s3);
+        assert_eq!(get_requests.len(), 2);
+        for request in get_requests {
+            assert_eq!(request.header("if-match"), Some(FAKE_S3_SOURCE_E_TAG));
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_chunksize_upload_pins_part_reads_to_first_chunk_e_tag() {
+        init_dummy_tracing_subscriber();
+
+        const SOURCE_SIZE: usize = 2 * MIB5;
+        const SOURCE_MULTIPART_E_TAG: &str = "\"0123456789abcdef0123456789abcdef-2\"";
+        let fake_s3 = FakeS3::start_with(|request| {
+            if request.method == "GET" {
+                return respond_to_ranged_get_object(
+                    request,
+                    SOURCE_SIZE as u64,
+                    SOURCE_MULTIPART_E_TAG,
+                );
+            }
+            respond_to_upload(request)
+        })
+        .await;
+        let config = build_fake_s3_source_and_target_config(&fake_s3, &["--auto-chunksize"]);
+        let object_parts = vec![
+            ObjectPart::builder().size(MIB5 as i64).build(),
+            ObjectPart::builder().size(MIB5 as i64).build(),
+        ];
+        let mut upload_manager = build_fake_s3_upload_manager_with_object_parts(
+            config,
+            SOURCE_SIZE as u64,
+            None,
+            Some(object_parts),
+        )
+        .await;
+
+        let mut first_chunk = build_source_get_object_output(vec![0u8; MIB5]);
+        first_chunk.e_tag = Some(SOURCE_MULTIPART_E_TAG.to_string());
+        upload_manager
+            .upload("target-bucket", "target-key", first_chunk)
+            .await
+            .unwrap();
+
+        let get_requests = source_get_object_requests(&fake_s3);
+        assert_eq!(get_requests.len(), 1);
+        assert_eq!(
+            get_requests[0].header("if-match"),
+            Some(SOURCE_MULTIPART_E_TAG)
+        );
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_part_precondition_failed_is_source_object_modified() {
+        init_dummy_tracing_subscriber();
+
+        const SOURCE_SIZE: usize = 2 * MIB5;
+        let fake_s3 = FakeS3::start_with(|request| {
+            if request.method == "GET" {
+                // The source object has been overwritten after the first chunk was read.
+                return FakeResponse::xml(
+                    412,
+                    "<Error><Code>PreconditionFailed</Code>\
+                     <Message>At least one of the pre-conditions you specified did not hold</Message></Error>",
+                );
+            }
+            respond_to_upload(request)
+        })
+        .await;
+        let config = build_fake_s3_source_and_target_config(
+            &fake_s3,
+            &[
+                "--multipart-threshold",
+                "5MiB",
+                "--multipart-chunksize",
+                "5MiB",
+            ],
+        );
+        let mut upload_manager =
+            build_fake_s3_upload_manager(config, SOURCE_SIZE as u64, None).await;
+
+        let error = upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(vec![0u8; MIB5]),
+            )
+            .await
+            .unwrap_err();
+
+        assert_source_object_modified(&error);
+        assert!(!has_complete_multipart_upload(&fake_s3));
+    }
+
+    #[tokio::test]
+    async fn disable_multipart_source_if_match_sends_no_if_match_on_part_reads() {
+        init_dummy_tracing_subscriber();
+
+        const SOURCE_SIZE: usize = 3 * MIB5;
+        let fake_s3 = FakeS3::start_with(|request| {
+            if request.method == "GET" {
+                return respond_to_ranged_get_object(
+                    request,
+                    SOURCE_SIZE as u64,
+                    FAKE_S3_SOURCE_E_TAG,
+                );
+            }
+            respond_to_upload(request)
+        })
+        .await;
+        let config = build_fake_s3_source_and_target_config(
+            &fake_s3,
+            &[
+                "--multipart-threshold",
+                "5MiB",
+                "--multipart-chunksize",
+                "5MiB",
+                "--disable-multipart-source-if-match",
+            ],
+        );
+        let mut upload_manager =
+            build_fake_s3_upload_manager(config, SOURCE_SIZE as u64, None).await;
+
+        upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(vec![0u8; MIB5]),
+            )
+            .await
+            .unwrap();
+
+        let get_requests = source_get_object_requests(&fake_s3);
+        assert_eq!(get_requests.len(), 2);
+        for request in get_requests {
+            assert_eq!(request.header("if-match"), None);
+        }
+    }
+
+    const FAKE_S3_LISTED_E_TAG: &str = "\"00000000000000000000000000000000-2\"";
+    const FAKE_S3_SOURCE_MULTIPART_E_TAG: &str = "\"0123456789abcdef0123456789abcdef-2\"";
+
+    fn is_upload_part_copy(request: &RecordedRequest) -> bool {
+        request.method == "PUT" && request.header("x-amz-copy-source").is_some()
+    }
+
+    fn respond_to_upload_part_copy(request: &RecordedRequest) -> FakeResponse {
+        if is_upload_part_copy(request) {
+            return FakeResponse::xml(
+                200,
+                "<CopyPartResult><ETag>&quot;0123456789abcdef0123456789abcdef&quot;</ETag>\
+                 <LastModified>2026-01-01T00:00:00.000Z</LastModified></CopyPartResult>",
+            );
+        }
+        respond_to_upload(request)
+    }
+
+    fn respond_to_upload_part_copy_with_precondition_failed(
+        request: &RecordedRequest,
+    ) -> FakeResponse {
+        if is_upload_part_copy(request) {
+            // The source object has been overwritten after the first chunk was read.
+            return FakeResponse::xml(
+                412,
+                "<Error><Code>PreconditionFailed</Code>\
+                 <Message>At least one of the pre-conditions you specified did not hold</Message></Error>",
+            );
+        }
+        respond_to_upload(request)
+    }
+
+    // Runs a 2-part server-side copy through both the fixed-chunksize and the auto-chunksize
+    // path, and returns the result and the UploadPartCopy requests of each path.
+    async fn run_multipart_server_side_copy(
+        respond: fn(&RecordedRequest) -> FakeResponse,
+        extra_args: &[&str],
+        copy_source_if_match: Option<String>,
+    ) -> Vec<(Result<PutObjectOutput>, Vec<RecordedRequest>)> {
+        const SOURCE_SIZE: usize = 2 * MIB5;
+        let mut results = Vec::new();
+        for auto_chunksize in [false, true] {
+            let fake_s3 = FakeS3::start_with(respond).await;
+            let mut args = vec!["--server-side-copy"];
+            let object_parts = if auto_chunksize {
+                args.push("--auto-chunksize");
+                Some(vec![
+                    ObjectPart::builder().size(MIB5 as i64).build(),
+                    ObjectPart::builder().size(MIB5 as i64).build(),
+                ])
+            } else {
+                args.extend([
+                    "--multipart-threshold",
+                    "5MiB",
+                    "--multipart-chunksize",
+                    "5MiB",
+                ]);
+                None
+            };
+            args.extend_from_slice(extra_args);
+            let config = build_fake_s3_source_and_target_config(&fake_s3, &args);
+            let mut upload_manager = build_fake_s3_upload_manager_with_object_parts(
+                config,
+                SOURCE_SIZE as u64,
+                None,
+                object_parts,
+            )
+            .await;
+            upload_manager.copy_source_if_match = copy_source_if_match.clone();
+
+            // The auto-chunksize path requires a multipart ETag.
+            let mut first_chunk = build_source_get_object_output(vec![0u8; MIB5]);
+            first_chunk.e_tag = Some(FAKE_S3_SOURCE_MULTIPART_E_TAG.to_string());
+            let result = upload_manager
+                .upload("target-bucket", "target-key", first_chunk)
+                .await;
+
+            let part_copies = fake_s3
+                .requests()
+                .into_iter()
+                .filter(is_upload_part_copy)
+                .collect();
+            results.push((result, part_copies));
+        }
+        results
+    }
+
+    #[tokio::test]
+    async fn multipart_server_side_copy_pins_part_copies_to_first_chunk_e_tag() {
+        init_dummy_tracing_subscriber();
+
+        for (result, part_copies) in
+            run_multipart_server_side_copy(respond_to_upload_part_copy, &[], None).await
+        {
+            result.unwrap();
+            assert_eq!(part_copies.len(), 2);
+            for request in part_copies {
+                assert_eq!(
+                    request.header("x-amz-copy-source-if-match"),
+                    Some(FAKE_S3_SOURCE_MULTIPART_E_TAG)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn multipart_server_side_copy_prefers_copy_source_if_match() {
+        init_dummy_tracing_subscriber();
+
+        for (result, part_copies) in run_multipart_server_side_copy(
+            respond_to_upload_part_copy,
+            &[],
+            Some(FAKE_S3_LISTED_E_TAG.to_string()),
+        )
+        .await
+        {
+            result.unwrap();
+            assert_eq!(part_copies.len(), 2);
+            for request in part_copies {
+                assert_eq!(
+                    request.header("x-amz-copy-source-if-match"),
+                    Some(FAKE_S3_LISTED_E_TAG)
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn disable_multipart_source_if_match_sends_no_copy_source_if_match() {
+        init_dummy_tracing_subscriber();
+
+        for (result, part_copies) in run_multipart_server_side_copy(
+            respond_to_upload_part_copy,
+            &["--disable-multipart-source-if-match"],
+            None,
+        )
+        .await
+        {
+            result.unwrap();
+            assert_eq!(part_copies.len(), 2);
+            for request in part_copies {
+                assert_eq!(request.header("x-amz-copy-source-if-match"), None);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn multipart_server_side_copy_part_precondition_failed_is_source_object_modified() {
+        init_dummy_tracing_subscriber();
+
+        for (result, part_copies) in run_multipart_server_side_copy(
+            respond_to_upload_part_copy_with_precondition_failed,
+            &[],
+            None,
+        )
+        .await
+        {
+            assert!(!part_copies.is_empty());
+            assert_source_object_modified(&result.unwrap_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn multipart_server_side_copy_copy_source_if_match_failed_is_not_source_object_modified()
+    {
+        init_dummy_tracing_subscriber();
+
+        // A 412 to the listed ETag of --copy-source-if-match fails the sync as before.
+        for (result, part_copies) in run_multipart_server_side_copy(
+            respond_to_upload_part_copy_with_precondition_failed,
+            &[],
+            Some(FAKE_S3_LISTED_E_TAG.to_string()),
+        )
+        .await
+        {
+            assert!(!part_copies.is_empty());
+            let error = result.unwrap_err();
+            assert!(error.downcast_ref::<S3syncError>().is_none(), "{error:?}");
+        }
     }
 
     fn init_dummy_tracing_subscriber() {

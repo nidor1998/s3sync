@@ -805,6 +805,7 @@ impl StorageTrait for S3Storage {
         sse_c: Option<String>,
         sse_c_key: SseCustomerKey,
         sse_c_key_md5: Option<String>,
+        if_match: Option<String>,
     ) -> Result<GetObjectOutput> {
         if self.config.dry_run {
             let head_object_result = self
@@ -821,11 +822,20 @@ impl StorageTrait for S3Storage {
                 .set_sse_customer_algorithm(sse_c)
                 .set_sse_customer_key(sse_c_key.key.clone())
                 .set_sse_customer_key_md5(sse_c_key_md5)
+                .set_if_match(if_match.clone())
                 .send()
-                .await
-                .context("aws_sdk_s3::client::head_object() failed.")?;
+                .await;
 
-            return Ok(convert_head_to_get_object_output(head_object_result));
+            if let Err(e) = &head_object_result {
+                if is_if_match_failed(&if_match, e.raw_response().map(|r| r.status().as_u16())) {
+                    debug_if_match_failed(key, &if_match, e);
+                    return Err(anyhow!(S3syncError::SourceObjectModified));
+                }
+            }
+
+            return Ok(convert_head_to_get_object_output(
+                head_object_result.context("aws_sdk_s3::client::head_object() failed.")?,
+            ));
         }
 
         let is_ranged = range.is_some();
@@ -843,8 +853,16 @@ impl StorageTrait for S3Storage {
             .set_sse_customer_algorithm(sse_c)
             .set_sse_customer_key(sse_c_key.key.clone())
             .set_sse_customer_key_md5(sse_c_key_md5)
+            .set_if_match(if_match.clone())
             .send()
             .await;
+
+        if let Err(e) = &result {
+            if is_if_match_failed(&if_match, e.raw_response().map(|r| r.status().as_u16())) {
+                debug_if_match_failed(key, &if_match, e);
+                return Err(anyhow!(S3syncError::SourceObjectModified));
+            }
+        }
 
         match result {
             Ok(output) => Ok(output),
@@ -1760,6 +1778,25 @@ fn is_express_onezone_storage(bucket: &str) -> bool {
     bucket.ends_with(EXPRESS_ONEZONE_STORAGE_SUFFIX)
 }
 
+// The object has been modified since the ETag was taken (412 to a request with If-Match). The
+// data read so far belongs to another object, so it must not be uploaded. Like any other
+// modification detected during the transfer, the object is skipped and synced on the next run.
+fn is_if_match_failed(if_match: &Option<String>, status: Option<u16>) -> bool {
+    if_match.is_some() && status == Some(412)
+}
+
+// The syncer warns about the skipped object, so this is only logged at debug level.
+fn debug_if_match_failed(key: &str, if_match: &Option<String>, e: &impl std::fmt::Display) {
+    debug!(
+        key = key,
+        if_match = if_match,
+        error = e.to_string(),
+        "the source object has been modified during the transfer (if-match failed). \
+         if the source storage always rejects If-Match on ranged requests, \
+         use --disable-multipart-source-if-match."
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1961,10 +1998,110 @@ mod tests {
                     None,
                     SseCustomerKey { key: None },
                     None,
+                    None,
                 )
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn get_object_if_match_failed_is_source_object_modified() {
+        use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start_with(|_| {
+            FakeResponse::xml(
+                412,
+                "<Error><Code>PreconditionFailed</Code>\
+                 <Message>At least one of the pre-conditions you specified did not hold</Message></Error>",
+            )
+        })
+        .await;
+
+        // With --dry-run, get_object() sends HeadObject instead of GetObject.
+        for dry_run in [false, true] {
+            let mut args = vec![
+                "s3sync",
+                "--source-access-key",
+                "source_access_key",
+                "--source-secret-access-key",
+                "source_secret_access_key",
+                "--source-region",
+                "us-east-1",
+                "--source-endpoint-url",
+                fake_s3.endpoint_url.as_str(),
+                "--source-force-path-style",
+                "--aws-max-attempts",
+                "1",
+            ];
+            if dry_run {
+                args.push("--dry-run");
+            }
+            args.extend(["s3://source-bucket", "./test_data/"]);
+            let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+            let (stats_sender, _) = async_channel::unbounded();
+
+            let storage = S3StorageFactory::create(
+                config.clone(),
+                config.source.clone(),
+                create_pipeline_cancellation_token(),
+                stats_sender,
+                config.source_client_config.clone(),
+                None,
+                None,
+                None,
+                Arc::new(AtomicBool::new(false)),
+                None,
+            )
+            .await;
+
+            let e = storage
+                .get_object(
+                    "data1",
+                    None,
+                    None,
+                    Some("bytes=0-9".to_string()),
+                    None,
+                    SseCustomerKey { key: None },
+                    None,
+                    Some("\"0123456789abcdef0123456789abcdef-2\"".to_string()),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                e.downcast_ref::<S3syncError>(),
+                Some(&S3syncError::SourceObjectModified),
+                "dry_run={dry_run}, {e:?}"
+            );
+
+            // Without If-Match, a 412 is not an ETag mismatch.
+            let e = storage
+                .get_object(
+                    "data1",
+                    None,
+                    None,
+                    Some("bytes=0-9".to_string()),
+                    None,
+                    SseCustomerKey { key: None },
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                e.downcast_ref::<S3syncError>().is_none(),
+                "dry_run={dry_run}, {e:?}"
+            );
+        }
+
+        let methods: Vec<String> = fake_s3
+            .requests()
+            .iter()
+            .map(|request| request.method.clone())
+            .collect();
+        assert_eq!(methods, vec!["GET", "GET", "HEAD", "HEAD"]);
     }
 
     #[tokio::test]

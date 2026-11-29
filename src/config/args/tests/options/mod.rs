@@ -17,6 +17,7 @@ mod copy_source_if_match;
 mod disable_additional_checksum_verify;
 mod disable_content_md5_header;
 mod disable_etag_verify;
+mod disable_multipart_source_if_match;
 mod disable_multipart_verify;
 mod disable_payload_signing;
 mod disable_stalled_stream_protection;

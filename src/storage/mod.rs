@@ -130,6 +130,9 @@ pub trait StorageTrait: DynClone {
         version_id: Option<String>,
         max_annotation_results: i32,
     ) -> Result<AnnotationMap>;
+    /// `if_match` is the ETag that the object must still have. If the object has been modified,
+    /// a remote storage fails with `S3syncError::SourceObjectModified`.
+    /// A local storage has no ETag and ignores it.
     #[allow(clippy::too_many_arguments)]
     async fn get_object(
         &self,
@@ -140,6 +143,7 @@ pub trait StorageTrait: DynClone {
         sse_c: Option<String>,
         sse_c_key: SseCustomerKey,
         sse_c_key_md5: Option<String>,
+        if_match: Option<String>,
     ) -> Result<GetObjectOutput>;
     async fn get_object_versions(&self, key: &str, max_keys: i32) -> Result<Vec<ObjectVersion>>;
     async fn get_object_tagging(

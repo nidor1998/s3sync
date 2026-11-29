@@ -1654,6 +1654,14 @@ Advanced:
       --copy-source-if-match
           Add an x-amz-copy-source-if-match header for CopyObject/UploadPartCopy requests.
           This is for like an optimistic lock. [env: COPY_SOURCE_IF_MATCH=]
+      --disable-multipart-source-if-match
+          Do not pin the source reads of a multipart transfer to the ETag of the first chunk.
+          By default, the ranged GetObject requests for parts 2..N (and the UploadPartCopy requests with
+          --server-side-copy) are sent with If-Match (x-amz-copy-source-if-match) of the first chunk's ETag, so
+          an object overwritten during the transfer is not spliced from two objects.
+          Use this option for S3-compatible storages that do not support If-Match on ranged requests.
+          
+          [env: DISABLE_MULTIPART_SOURCE_IF_MATCH=]
       --if-none-match
           Uploads the object only if the object key name does not already exist in the specified bucket.
           This is for like an optimistic lock. [env: IF_NONE_MATCH=]
