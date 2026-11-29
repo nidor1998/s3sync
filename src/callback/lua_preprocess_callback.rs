@@ -250,12 +250,12 @@ impl LuaPreprocessCallback {
 
         let acl: Option<ObjectCannedAcl> =
             // skipcq: RS-W1006
-            match modified_update_metadata.get::<Option<String>>("acl") {
-                Ok(Some(acl_str)) => acl_str
+            match get_optional_field::<String>(&modified_update_metadata, "acl")? {
+                Some(acl_str) => acl_str
                     .parse::<ObjectCannedAcl>()
                     .context("acl parse error")?
                     .into(),
-                _ => None,
+                None => None,
             };
         if let Some(acl) = &acl {
             // skipcq: RS-W1006
@@ -272,33 +272,28 @@ impl LuaPreprocessCallback {
             }
         }
         upload_metadata.acl = acl;
-        upload_metadata.cache_control = modified_update_metadata
-            .get("cache_control")
-            .unwrap_or_default();
-        upload_metadata.content_disposition = modified_update_metadata
-            .get("content_disposition")
-            .unwrap_or_default();
-        upload_metadata.content_encoding = modified_update_metadata
-            .get("content_encoding")
-            .unwrap_or_default();
-        upload_metadata.content_language = modified_update_metadata
-            .get("content_language")
-            .unwrap_or_default();
-        upload_metadata.content_type = modified_update_metadata
-            .get("content_type")
-            .unwrap_or_default();
+        upload_metadata.cache_control =
+            get_optional_field(&modified_update_metadata, "cache_control")?;
+        upload_metadata.content_disposition =
+            get_optional_field(&modified_update_metadata, "content_disposition")?;
+        upload_metadata.content_encoding =
+            get_optional_field(&modified_update_metadata, "content_encoding")?;
+        upload_metadata.content_language =
+            get_optional_field(&modified_update_metadata, "content_language")?;
+        upload_metadata.content_type =
+            get_optional_field(&modified_update_metadata, "content_type")?;
 
         let expires: Option<DateTime> =
-            match modified_update_metadata.get::<Option<String>>("expires_string") {
-                Ok(Some(expires_str)) => Some(
+            match get_optional_field::<String>(&modified_update_metadata, "expires_string")? {
+                Some(expires_str) => Some(
                     DateTime::from_str(&expires_str, DateTimeFormat::DateTime)
                         .context("expires_string parse error")?,
                 ),
-                _ => None,
+                None => None,
             };
         upload_metadata.expires = expires;
         let metadata_lua: Option<mlua::Table> =
-            modified_update_metadata.get("metadata").unwrap_or_default();
+            get_optional_field(&modified_update_metadata, "metadata")?;
         if let Some(metadata_table) = metadata_lua {
             let mut metadata: HashMap<String, String> = HashMap::new();
             for pair in metadata_table.pairs::<String, String>() {
@@ -311,13 +306,13 @@ impl LuaPreprocessCallback {
         }
 
         let request_payer: Option<RequestPayer> =
-            match modified_update_metadata.get::<Option<String>>("request_payer") {
-                Ok(Some(payer_str)) => Some(
+            match get_optional_field::<String>(&modified_update_metadata, "request_payer")? {
+                Some(payer_str) => Some(
                     payer_str
                         .parse::<RequestPayer>()
                         .context("request_payer parse error")?,
                 ),
-                _ => None,
+                None => None,
             };
         if let Some(request_payer) = &request_payer {
             // skipcq: RS-W1006
@@ -338,13 +333,13 @@ impl LuaPreprocessCallback {
         }
         upload_metadata.request_payer = request_payer;
         let storage_class: Option<StorageClass> =
-            match modified_update_metadata.get::<Option<String>>("storage_class") {
-                Ok(Some(class_str)) => Some(
+            match get_optional_field::<String>(&modified_update_metadata, "storage_class")? {
+                Some(class_str) => Some(
                     class_str
                         .parse::<StorageClass>()
                         .context("storage_class parse error")?,
                 ),
-                _ => None,
+                None => None,
             };
         if let Some(storage_class) = &storage_class {
             // skipcq: RS-W1006
@@ -365,10 +360,9 @@ impl LuaPreprocessCallback {
         }
         upload_metadata.storage_class = storage_class;
 
-        upload_metadata.website_redirect_location = modified_update_metadata
-            .get("website_redirect_location")
-            .unwrap_or_default();
-        upload_metadata.tagging = modified_update_metadata.get("tagging").unwrap_or_default();
+        upload_metadata.website_redirect_location =
+            get_optional_field(&modified_update_metadata, "website_redirect_location")?;
+        upload_metadata.tagging = get_optional_field(&modified_update_metadata, "tagging")?;
 
         trace!(
             "lua preprocess_callback upload_metadata: {:?}",
@@ -382,6 +376,15 @@ impl LuaPreprocessCallback {
 
         Ok(())
     }
+}
+
+// Reads an optional field from the table returned by the Lua preprocess callback.
+// Only nil is treated as None; a value of the wrong type is an error so that the
+// upload fails instead of silently clearing the field.
+fn get_optional_field<T: mlua::FromLua>(table: &mlua::Table, name: &str) -> Result<Option<T>> {
+    table
+        .get::<Option<T>>(name)
+        .with_context(|| format!("preprocess_callback returned an invalid value for '{name}'"))
 }
 
 #[cfg(test)]
@@ -537,5 +540,79 @@ mod tests {
             ("checksum_type".to_string(), "FULL_OBJECT".to_string()),
         ]);
         assert_eq!(metadata, expected);
+    }
+
+    fn empty_upload_metadata() -> UploadMetadata {
+        UploadMetadata {
+            acl: None,
+            cache_control: Some("no-cache".to_string()),
+            content_disposition: None,
+            content_encoding: None,
+            content_language: None,
+            content_type: None,
+            expires: None,
+            metadata: None,
+            request_payer: None,
+            storage_class: None,
+            website_redirect_location: None,
+            tagging: Some("tag1=value1".to_string()),
+        }
+    }
+
+    async fn run_preprocess_script(script: &str) -> (Result<()>, UploadMetadata) {
+        let callback_script = format!(
+            "function preprocess_callback(source_object, upload_metadata)\n{script}\nreturn true, upload_metadata\nend"
+        );
+        let mut callback = LuaPreprocessCallback::new(8 * 1024 * 1024, false, false, 5000);
+        callback.lua.load_and_compile(&callback_script).unwrap();
+
+        let source_object = GetObjectOutput::builder().build();
+        let mut metadata = empty_upload_metadata();
+        let result = callback
+            .preprocess_before_upload("key1", &source_object, &mut metadata)
+            .await;
+        (result, metadata)
+    }
+
+    #[tokio::test]
+    async fn preprocess_wrong_typed_fields_return_error() {
+        let cases = [
+            "upload_metadata.tagging = {a = \"b\"}",
+            "upload_metadata.cache_control = true",
+            "upload_metadata.content_disposition = {}",
+            "upload_metadata.content_encoding = false",
+            "upload_metadata.content_language = {}",
+            "upload_metadata.content_type = true",
+            "upload_metadata.website_redirect_location = {}",
+            "upload_metadata.acl = true",
+            "upload_metadata.expires_string = {}",
+            "upload_metadata.request_payer = true",
+            "upload_metadata.storage_class = {}",
+            "upload_metadata.metadata = \"not a table\"",
+        ];
+        for case in cases {
+            let (result, _) = run_preprocess_script(case).await;
+            let err = result.expect_err(case);
+            assert!(!is_callback_cancelled(&err), "{case}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn preprocess_nil_fields_clear_values() {
+        let (result, metadata) = run_preprocess_script(
+            "upload_metadata.tagging = nil\nupload_metadata.cache_control = nil",
+        )
+        .await;
+        result.unwrap();
+        assert!(metadata.tagging.is_none());
+        assert!(metadata.cache_control.is_none());
+    }
+
+    #[tokio::test]
+    async fn preprocess_unmodified_fields_are_kept() {
+        let (result, metadata) = run_preprocess_script("").await;
+        result.unwrap();
+        assert_eq!(metadata.tagging.unwrap(), "tag1=value1");
+        assert_eq!(metadata.cache_control.unwrap(), "no-cache");
     }
 }
