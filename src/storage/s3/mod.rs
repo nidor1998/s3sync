@@ -3,6 +3,8 @@ use anyhow::{Context, Result, anyhow};
 use async_channel::Sender;
 use async_trait::async_trait;
 use aws_sdk_s3::Client;
+use aws_sdk_s3::config::http::HttpResponse;
+use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::delete_object::DeleteObjectOutput;
 use aws_sdk_s3::operation::delete_object_annotation::DeleteObjectAnnotationOutput;
 use aws_sdk_s3::operation::delete_object_tagging::DeleteObjectTaggingOutput;
@@ -55,6 +57,8 @@ use crate::types::{
 const EXPRESS_ONEZONE_STORAGE_SUFFIX: &str = "--x-s3";
 
 mod client_builder;
+#[cfg(test)]
+pub(crate) mod fake_s3;
 mod upload_manager;
 
 pub struct S3StorageFactory {}
@@ -824,6 +828,7 @@ impl StorageTrait for S3Storage {
             return Ok(convert_head_to_get_object_output(head_object_result));
         }
 
+        let is_ranged = range.is_some();
         let result = self
             .client
             .as_ref()
@@ -839,10 +844,23 @@ impl StorageTrait for S3Storage {
             .set_sse_customer_key(sse_c_key.key.clone())
             .set_sse_customer_key_md5(sse_c_key_md5)
             .send()
-            .await
-            .context("aws_sdk_s3::client::get_object() failed.")?;
+            .await;
 
-        Ok(result)
+        match result {
+            Ok(output) => Ok(output),
+            // The ranges are computed from the listed size, so a range that is not satisfiable
+            // means that the source object has shrunk after it was listed.
+            Err(e) if is_ranged && is_range_not_satisfiable(&e) => {
+                warn!(
+                    key = key,
+                    error = e.to_string(),
+                    "the requested range is not satisfiable. \
+                     the source object was modified after it was listed."
+                );
+                Err(anyhow!(S3syncError::SourceObjectModified))
+            }
+            Err(e) => Err(anyhow!(e).context("aws_sdk_s3::client::get_object() failed.")),
+        }
     }
 
     async fn get_object_versions(&self, key: &str, max_keys: i32) -> Result<Vec<ObjectVersion>> {
@@ -1731,6 +1749,11 @@ pub fn remove_s3_prefix(key: &str, prefix: &str) -> String {
 
 pub fn generate_full_key(prefix: &str, key: &str) -> String {
     format!("{prefix}{key}")
+}
+
+fn is_range_not_satisfiable<E>(e: &SdkError<E, HttpResponse>) -> bool {
+    e.raw_response()
+        .is_some_and(|response| response.status().as_u16() == 416)
 }
 
 fn is_express_onezone_storage(bucket: &str) -> bool {

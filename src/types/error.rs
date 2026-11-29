@@ -9,6 +9,20 @@ pub enum S3syncError {
     Cancelled,
     #[error("an error occurred while downloading an object")]
     DownloadForceRetryableError,
+    #[error(
+        "the source object was modified after it was listed. it will be synced on the next run."
+    )]
+    SourceObjectModified,
+}
+
+/// Returns true when the source object was modified after it was listed.
+///
+/// A retry compares the object with the same listing, so it cannot succeed.
+pub fn is_source_object_modified_error(e: &Error) -> bool {
+    matches!(
+        e.downcast_ref::<S3syncError>(),
+        Some(S3syncError::SourceObjectModified)
+    )
 }
 
 pub fn is_cancelled_error(e: &Error) -> bool {
@@ -29,5 +43,16 @@ mod tests {
         assert!(!is_cancelled_error(&anyhow!(
             S3syncError::DirectoryTraversalError
         )));
+    }
+
+    #[test]
+    fn is_source_object_modified_error_test() {
+        assert!(is_source_object_modified_error(&anyhow!(
+            S3syncError::SourceObjectModified
+        )));
+        assert!(!is_source_object_modified_error(&anyhow!(
+            S3syncError::DownloadForceRetryableError
+        )));
+        assert!(!is_source_object_modified_error(&anyhow!("other error")));
     }
 }
