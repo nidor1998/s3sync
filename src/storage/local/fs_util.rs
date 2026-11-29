@@ -58,6 +58,10 @@ async fn regular_file_metadata(path: &PathBuf) -> std::io::Result<std::fs::Metad
 /// appears, and the file type is verified with fstat(2) on the handle that was opened. The handle
 /// is only used for fstat(2) and is closed here, so O_NONBLOCK never affects any read (it has no
 /// effect on regular files anyway).
+///
+/// This only protects this lookup. A caller that reads the file opens the path again with a
+/// normal blocking open, so it should call this right before that open to keep the window in
+/// which the path can be swapped for a FIFO as small as possible.
 async fn open_and_stat_regular_file(path: &Path) -> std::io::Result<std::fs::Metadata> {
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);

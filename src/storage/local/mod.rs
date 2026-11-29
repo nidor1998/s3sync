@@ -198,7 +198,10 @@ impl LocalStorage {
         if !regular_file_check_result? {
             let path = entry.path().to_str().unwrap();
 
-            debug!(path = path, "skip non regular file.");
+            // Directories and symlinks returned above, so this is a special file such as a FIFO,
+            // a socket or a device. It is not synced, so with --delete the object at its key is
+            // deleted from the target. Log it at warning level so that this is not silent.
+            warn!(path = path, "skip special file (not a regular file).");
 
             return Ok(false);
         }
@@ -1498,6 +1501,12 @@ impl StorageTrait for LocalStorage {
             return Err(anyhow!(SdkError::service_error(get_object_error, response)));
         }
 
+        // Check the file type before anything opens the path with a blocking open: the body
+        // stream and the checksum generation both open it, and opening a FIFO (for example, a
+        // file replaced with a FIFO after it was listed) blocks until a writer appears. This
+        // check does not block, and fails if the path is not a regular file.
+        let file_size = fs_util::get_file_size(&path).await?;
+
         let content_type = if self.config.no_guess_mime_type {
             None
         } else {
@@ -1548,11 +1557,11 @@ impl StorageTrait for LocalStorage {
                 "bytes {}-{}/{}",
                 file_range.offset,
                 file_range.offset + file_range.size - 1,
-                fs_util::get_file_size(&path).await?
+                file_size
             ));
         } else {
             body = Some(ByteStream::from_path(path.clone()).await?);
-            content_length = fs_util::get_file_size(&path).await? as i64;
+            content_length = file_size as i64;
             content_range = None;
         }
 
@@ -5900,6 +5909,77 @@ mod tests {
         assert!(result.is_ok(), "check_dir_entry() blocked on a FIFO");
         assert!(!result.unwrap().unwrap());
         assert!(!has_warning.load(Ordering::SeqCst));
+    }
+
+    // A file that was listed as a regular file and then replaced with a FIFO must be reported as
+    // an error instead of hanging when the path is opened for reading.
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn get_object_fifo_returns_error_without_blocking() {
+        init_dummy_tracing_subscriber();
+
+        let source_dir = tempfile::tempdir().unwrap();
+        let fifo_path = source_dir.path().join("pipe");
+        make_fifo(&fifo_path);
+        let source_path = format!("{}/", source_dir.path().to_str().unwrap());
+
+        // The additional checksum is generated from the path before the last modified time is
+        // read, so a blocking open of the FIFO would hang there.
+        let args = vec![
+            "s3sync",
+            "--target-access-key",
+            "dummy_access_key",
+            "--target-secret-access-key",
+            "dummy_secret_access_key",
+            "--additional-checksum-algorithm",
+            "SHA256",
+            source_path.as_str(),
+            "s3://dummy-bucket",
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let (stats_sender, _) = async_channel::unbounded();
+
+        let storage = LocalStorageFactory::create(
+            config.clone(),
+            config.source.clone(),
+            create_pipeline_cancellation_token(),
+            stats_sender,
+            config.source_client_config.clone(),
+            None,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+
+        for range in [None, Some("bytes=0-9".to_string())] {
+            let result = tokio::time::timeout(FIFO_TEST_TIMEOUT, async {
+                storage
+                    .get_object(
+                        "pipe",
+                        None,
+                        None,
+                        range.clone(),
+                        None,
+                        SseCustomerKey { key: None },
+                        None,
+                        None,
+                    )
+                    .await
+            })
+            .await;
+            if result.is_err() {
+                release_fifo_readers(&fifo_path);
+            }
+
+            assert!(result.is_ok(), "get_object() blocked on a FIFO: {range:?}");
+            let e = result.unwrap().unwrap_err();
+            assert!(
+                e.to_string().contains("not a regular file"),
+                "unexpected error for {range:?}: {e:?}"
+            );
+        }
     }
 
     #[tokio::test]
