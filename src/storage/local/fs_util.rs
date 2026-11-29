@@ -6,7 +6,9 @@ use anyhow::{Context, Result};
 use aws_sdk_s3::primitives::DateTime;
 use regex::Regex;
 use tempfile::NamedTempFile;
-use tracing::{debug, warn};
+use tracing::debug;
+#[cfg(unix)]
+use tracing::warn;
 
 pub fn check_directory_traversal(key: &str) -> bool {
     key.split(['/', '\\']).any(segment_is_dot_traversal)
@@ -151,7 +153,9 @@ pub async fn create_temp_file_from_key(path: &Path, key: &str) -> Result<NamedTe
 ///   file is owned by the user running the sync, so it is first given the old file's group
 ///   (which succeeds when that user is a member of it). When it still has another group, its
 ///   group bits are restricted to the old file's "other" bits, because the members of the new
-///   group may only have had "other" access to the old file;
+///   group may only have had "other" access to the old file. ACLs are not copied: on a file
+///   with an extended POSIX ACL the group bits are the ACL mask, so the owning group of the new
+///   file may get more access than its ACL entry gave it on the old file;
 /// - otherwise, the mode that any new file created in that directory gets (0o666 restricted by
 ///   the umask, or by a default ACL). It is probed once per directory and cached.
 ///
