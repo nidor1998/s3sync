@@ -788,7 +788,11 @@ impl LocalStorage {
             let source_key = key.to_string();
             let source_version_id = source_version_id.clone();
             // Parts 2..N are read only from the source object that the first chunk was read from.
-            let source_e_tag = source_e_tag.clone();
+            let source_if_match = if self.config.disable_multipart_source_if_match {
+                None
+            } else {
+                source_e_tag.clone()
+            };
             let source_sse_c = self.config.source_sse_c.clone();
             let source_sse_c_key = self.config.source_sse_c_key.clone();
             let source_sse_c_key_md5 = self.config.source_sse_c_key_md5.clone();
@@ -849,7 +853,7 @@ impl LocalStorage {
                             source_sse_c,
                             source_sse_c_key,
                             source_sse_c_key_md5,
-                            source_e_tag,
+                            source_if_match,
                         )
                         .await
                         .context("get_object() failed.")?;
@@ -5646,7 +5650,7 @@ mod tests {
         )
         .await;
 
-        let _ = storage
+        storage
             .put_object(
                 "large.dat",
                 source_storage,
@@ -5665,7 +5669,8 @@ mod tests {
                 None,
                 None,
             )
-            .await;
+            .await
+            .unwrap();
 
         // Parts 2 and 3 are read from the source object of the first chunk only.
         let requests = fake_s3.requests();

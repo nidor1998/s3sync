@@ -83,6 +83,7 @@ const DEFAULT_DISABLE_CONTENT_MD5_HEADER: bool = false;
 const DEFAULT_DELETE_EXCLUDED: bool = false;
 const DEFAULT_FULL_OBJECT_CHECKSUM: bool = false;
 const DEFAULT_DISABLE_EXPRESS_ONE_ZONE_ADDITIONAL_CHECKSUM: bool = false;
+const DEFAULT_DISABLE_MULTIPART_SOURCE_IF_MATCH: bool = false;
 const DEFAULT_MAX_PARALLEL_MULTIPART_UPLOADS: u16 = 16;
 const DEFAULT_MAX_PARALLEL_LISTINGS: u16 = 16;
 const DEFAULT_OBJECT_LISTING_QUEUE_SIZE: u32 = 200000;
@@ -897,6 +898,14 @@ This is for like an optimistic lock."#)]
     #[arg(long, env, conflicts_with_all = ["enable_versioning", "point_in_time"], requires = "server_side_copy", default_value_t = DEFAULT_COPY_SOURCE_IF_MATCH, help_heading = "Advanced", long_help=r#"Add an x-amz-copy-source-if-match header for CopyObject/UploadPartCopy requests.
 This is for like an optimistic lock."#)]
     copy_source_if_match: bool,
+
+    #[arg(long, env, default_value_t = DEFAULT_DISABLE_MULTIPART_SOURCE_IF_MATCH, help_heading = "Advanced",
+    long_help=r#"Do not pin the source reads of a multipart transfer to the ETag of the first chunk.
+By default, the ranged GetObject requests for parts 2..N (and the UploadPartCopy requests with
+--server-side-copy) are sent with If-Match (x-amz-copy-source-if-match) of the first chunk's ETag, so
+an object overwritten during the transfer is not spliced from two objects.
+Use this option for S3-compatible storages that do not support If-Match on ranged requests."#)]
+    disable_multipart_source_if_match: bool,
 
     #[arg(long, env, conflicts_with_all = ["enable_versioning", "point_in_time", "if_match"], default_value_t = DEFAULT_IF_NONE_MATCH, help_heading = "Advanced", long_help=r#"Uploads the object only if the object key name does not already exist in the specified bucket.
 This is for like an optimistic lock."#)]
@@ -2305,6 +2314,7 @@ impl TryFrom<CLIArgs> for Config {
             if_match: value.if_match,
             if_none_match: value.if_none_match,
             copy_source_if_match: value.copy_source_if_match,
+            disable_multipart_source_if_match: value.disable_multipart_source_if_match,
             max_delete: value.max_delete,
             ignore_glacier_warnings: value.ignore_glacier_warnings,
             enable_sync_object_annotations: value.enable_sync_object_annotations,

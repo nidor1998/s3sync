@@ -131,7 +131,7 @@ pub trait StorageTrait: DynClone {
         max_annotation_results: i32,
     ) -> Result<AnnotationMap>;
     /// `if_match` is the ETag that the object must still have. If the object has been modified,
-    /// a remote storage fails with `S3syncError::DownloadForceRetryableError`.
+    /// a remote storage fails with `S3syncError::SourceObjectModified`.
     /// A local storage has no ETag and ignores it.
     #[allow(clippy::too_many_arguments)]
     async fn get_object(

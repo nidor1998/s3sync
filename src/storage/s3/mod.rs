@@ -829,7 +829,7 @@ impl StorageTrait for S3Storage {
             if let Err(e) = &head_object_result {
                 if is_if_match_failed(&if_match, e.raw_response().map(|r| r.status().as_u16())) {
                     warn_if_match_failed(key, &if_match);
-                    return Err(anyhow!(S3syncError::DownloadForceRetryableError));
+                    return Err(anyhow!(S3syncError::SourceObjectModified));
                 }
             }
 
@@ -860,7 +860,7 @@ impl StorageTrait for S3Storage {
         if let Err(e) = &result {
             if is_if_match_failed(&if_match, e.raw_response().map(|r| r.status().as_u16())) {
                 warn_if_match_failed(key, &if_match);
-                return Err(anyhow!(S3syncError::DownloadForceRetryableError));
+                return Err(anyhow!(S3syncError::SourceObjectModified));
             }
         }
 
@@ -1779,8 +1779,8 @@ fn is_express_onezone_storage(bucket: &str) -> bool {
 }
 
 // The object has been modified since the ETag was taken (412 to a request with If-Match). The
-// data read so far belongs to another object, so the whole object must be transferred again. The
-// retry takes the ETag again, so it can succeed (a different size is detected separately).
+// data read so far belongs to another object, so it must not be uploaded. Like any other
+// modification detected during the transfer, the object is skipped and synced on the next run.
 fn is_if_match_failed(if_match: &Option<String>, status: Option<u16>) -> bool {
     if_match.is_some() && status == Some(412)
 }
@@ -2002,7 +2002,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_object_if_match_failed_is_force_retryable() {
+    async fn get_object_if_match_failed_is_source_object_modified() {
         use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
 
         init_dummy_tracing_subscriber();
@@ -2068,7 +2068,7 @@ mod tests {
                 .unwrap_err();
             assert_eq!(
                 e.downcast_ref::<S3syncError>(),
-                Some(&S3syncError::DownloadForceRetryableError),
+                Some(&S3syncError::SourceObjectModified),
                 "dry_run={dry_run}, {e:?}"
             );
 
