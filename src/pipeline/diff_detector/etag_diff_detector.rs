@@ -73,6 +73,25 @@ impl ETagDiffDetector {
         })
     }
 
+    // With --check-mtime-and-etag, the modification time is checked first and the ETag only
+    // when the source is newer. If the ETag cannot be compared (e.g. SSE-KMS), fall back to the
+    // modification time so that a newer source is not skipped forever.
+    fn is_source_newer_in_mtime_mode(
+        &self,
+        source_last_modified: &aws_sdk_s3::primitives::DateTime,
+        target_last_modified: Option<&aws_sdk_s3::primitives::DateTime>,
+    ) -> bool {
+        if !self.config.filter_config.check_mtime_and_etag {
+            return false;
+        }
+
+        match target_last_modified {
+            // GetObjectOutput doesn't have nanos
+            Some(target_last_modified) => target_last_modified.secs() < source_last_modified.secs(),
+            None => false,
+        }
+    }
+
     async fn are_different_e_tags(
         &self,
         key: &str,
@@ -92,6 +111,15 @@ impl ETagDiffDetector {
 
         if let Some(sse) = head_target_object_output.server_side_encryption() {
             if sse != &ServerSideEncryption::Aes256 {
+                let sync_by_mtime = self.is_source_newer_in_mtime_mode(
+                    source_object.last_modified(),
+                    head_target_object_output.last_modified(),
+                );
+                let message = if sync_by_mtime {
+                    "ETag cannot be compared. Only ServerSideEncryption::Aes256 is supported. The source is newer, so the object will be synced."
+                } else {
+                    "Object filtered. Only ServerSideEncryption::Aes256 is supported."
+                };
                 self.target
                     .send_stats(SyncWarning {
                         key: key.to_string(),
@@ -116,9 +144,7 @@ impl ETagDiffDetector {
                 event_data.source_size = Some(source_object.size() as u64);
                 event_data.target_size =
                     head_target_object_output.content_length().map(|v| v as u64);
-                event_data.message = Some(
-                    "Object filtered. Only ServerSideEncryption::Aes256 is supported.".to_string(),
-                );
+                event_data.message = Some(message.to_string());
                 self.config.event_manager.trigger_event(event_data).await;
 
                 warn!(
@@ -130,7 +156,8 @@ impl ETagDiffDetector {
                     source_size = source_object.size(),
                     target_size = head_target_object_output.content_length().unwrap(),
                     key = key,
-                    "Object filtered. Only ServerSideEncryption::Aes256 is supported."
+                    "{}",
+                    message
                 );
 
                 if self.config.report_sync_status {
@@ -150,7 +177,7 @@ impl ETagDiffDetector {
                         target_last_modified = target_last_modified,
                         source_size = source_object.size(),
                         target_size = head_target_object_output.content_length().unwrap(),
-                        "Object filtered. Only ServerSideEncryption::Aes256 is supported."
+                        "Unknown. Only ServerSideEncryption::Aes256 is supported."
                     );
 
                     self.sync_stats_report
@@ -159,7 +186,7 @@ impl ETagDiffDetector {
                         .increment_etag_unknown();
                 }
 
-                return Ok(false);
+                return Ok(sync_by_mtime);
             }
         }
 
@@ -241,6 +268,15 @@ impl ETagDiffDetector {
 
             if let Some(sse) = head_source_object_output.server_side_encryption() {
                 if sse != &ServerSideEncryption::Aes256 {
+                    let sync_by_mtime = self.is_source_newer_in_mtime_mode(
+                        source_object.last_modified(),
+                        head_target_object_output.last_modified(),
+                    );
+                    let message = if sync_by_mtime {
+                        "ETag cannot be compared. Only ServerSideEncryption::Aes256 is supported. The source is newer, so the object will be synced."
+                    } else {
+                        "Object filtered. Only ServerSideEncryption::Aes256 is supported."
+                    };
                     self.target
                         .send_stats(SyncWarning {
                             key: key.to_string(),
@@ -266,10 +302,7 @@ impl ETagDiffDetector {
                     event_data.source_size = Some(source_object.size() as u64);
                     event_data.target_size =
                         head_target_object_output.content_length().map(|v| v as u64);
-                    event_data.message = Some(
-                        "Object filtered. Only ServerSideEncryption::Aes256 is supported."
-                            .to_string(),
-                    );
+                    event_data.message = Some(message.to_string());
                     self.config.event_manager.trigger_event(event_data).await;
 
                     warn!(
@@ -281,7 +314,8 @@ impl ETagDiffDetector {
                         source_size = head_source_object_output.content_length().unwrap(),
                         target_size = head_target_object_output.content_length().unwrap(),
                         key = key,
-                        "object filtered. Only ServerSideEncryption::Aes256 is supported."
+                        "{}",
+                        message
                     );
 
                     if self.config.report_sync_status {
@@ -310,7 +344,7 @@ impl ETagDiffDetector {
                             .increment_etag_unknown();
                     }
 
-                    return Ok(false);
+                    return Ok(sync_by_mtime);
                 }
             }
 
@@ -437,6 +471,21 @@ impl ETagDiffDetector {
 
         if let Some(sse) = head_target_object_output.server_side_encryption() {
             if sse != &ServerSideEncryption::Aes256 {
+                // The source cannot be shown to be newer without its last modified time.
+                let sync_by_mtime =
+                    head_source_object_output
+                        .last_modified()
+                        .is_some_and(|source_last_modified| {
+                            self.is_source_newer_in_mtime_mode(
+                                source_last_modified,
+                                head_target_object_output.last_modified(),
+                            )
+                        });
+                let message = if sync_by_mtime {
+                    "ETag cannot be compared. Only ServerSideEncryption::Aes256 is supported. The source is newer, so the object will be synced."
+                } else {
+                    "Object filtered. Only ServerSideEncryption::Aes256 is supported."
+                };
                 self.target
                     .send_stats(SyncWarning {
                         key: key.to_string(),
@@ -462,9 +511,7 @@ impl ETagDiffDetector {
                     head_source_object_output.content_length().map(|v| v as u64);
                 event_data.target_size =
                     head_target_object_output.content_length().map(|v| v as u64);
-                event_data.message = Some(
-                    "Object filtered. Only ServerSideEncryption::Aes256 is supported.".to_string(),
-                );
+                event_data.message = Some(message.to_string());
                 self.config.event_manager.trigger_event(event_data).await;
 
                 warn!(
@@ -476,7 +523,8 @@ impl ETagDiffDetector {
                     source_size = head_source_object_output.content_length().unwrap(),
                     target_size = head_target_object_output.content_length().unwrap(),
                     key = key,
-                    "Object filtered. Only ServerSideEncryption::Aes256 is supported."
+                    "{}",
+                    message
                 );
 
                 if self.config.report_sync_status {
@@ -505,7 +553,7 @@ impl ETagDiffDetector {
                         .increment_etag_unknown();
                 }
 
-                return Ok(false);
+                return Ok(sync_by_mtime);
             }
         }
 
@@ -760,6 +808,15 @@ impl ETagDiffDetector {
 
             if let Some(sse) = head_source_object_output.server_side_encryption() {
                 if sse != &ServerSideEncryption::Aes256 {
+                    let sync_by_mtime = self.is_source_newer_in_mtime_mode(
+                        source_object.last_modified(),
+                        head_target_object_output.last_modified(),
+                    );
+                    let message = if sync_by_mtime {
+                        "ETag cannot be compared. Only ServerSideEncryption::Aes256 is supported. The source is newer, so the object will be synced."
+                    } else {
+                        "Object filtered. Only ServerSideEncryption::Aes256 is supported."
+                    };
                     self.target
                         .send_stats(SyncWarning {
                             key: key.to_string(),
@@ -782,10 +839,7 @@ impl ETagDiffDetector {
                     event_data.source_size = Some(source_object.size() as u64);
                     event_data.target_size =
                         head_target_object_output.content_length().map(|v| v as u64);
-                    event_data.message = Some(
-                        "Object filtered. Only ServerSideEncryption::Aes256 is supported."
-                            .to_string(),
-                    );
+                    event_data.message = Some(message.to_string());
                     self.config.event_manager.trigger_event(event_data).await;
 
                     warn!(
@@ -797,7 +851,8 @@ impl ETagDiffDetector {
                         source_size = head_source_object_output.content_length().unwrap(),
                         target_size = head_target_object_output.content_length().unwrap(),
                         key = key,
-                        "Object filtered. Only ServerSideEncryption::Aes256 is supported."
+                        "{}",
+                        message
                     );
 
                     if self.config.report_sync_status {
@@ -823,7 +878,7 @@ impl ETagDiffDetector {
                             .increment_etag_unknown();
                     }
 
-                    return Ok(false);
+                    return Ok(sync_by_mtime);
                 }
             }
 
@@ -884,6 +939,7 @@ mod tests {
     use tracing_subscriber::EnvFilter;
 
     use super::*;
+    use crate::types::SyncStatistics;
 
     const TEST_OBJECT_ETAG: &str = "e10adc3949ba59abbe56e057f20f883e";
 
@@ -1687,6 +1743,205 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    async fn create_diff_detector(
+        args: Vec<&str>,
+    ) -> (
+        ETagDiffDetector,
+        Arc<AtomicBool>,
+        async_channel::Receiver<SyncStatistics>,
+    ) {
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let cancellation_token = create_pipeline_cancellation_token();
+        let (stats_sender, stats_receiver) = async_channel::unbounded();
+        let has_warning = Arc::new(AtomicBool::new(false));
+
+        let StoragePair { target, source } = create_storage_pair(
+            config.clone(),
+            cancellation_token.clone(),
+            stats_sender,
+            has_warning.clone(),
+        )
+        .await;
+
+        (
+            ETagDiffDetector {
+                config: config.clone(),
+                source: dyn_clone::clone_box(&*(source)),
+                target: dyn_clone::clone_box(&*(target)),
+                sync_stats_report: Arc::new(Mutex::new(SyncStatsReport::default())),
+                cancellation_token: create_pipeline_cancellation_token(),
+            },
+            has_warning,
+            stats_receiver,
+        )
+    }
+
+    fn build_kms_head_object_output(last_modified_secs: i64) -> HeadObjectOutput {
+        head_object::builders::HeadObjectOutputBuilder::default()
+            .set_content_length(Some(6))
+            .last_modified(DateTime::from_secs(last_modified_secs))
+            .e_tag("e_tag")
+            .server_side_encryption(ServerSideEncryption::AwsKms)
+            .build()
+    }
+
+    fn build_source_object(last_modified_secs: i64) -> S3syncObject {
+        S3syncObject::NotVersioning(
+            Object::builder()
+                .key("6byte.dat")
+                .size(6)
+                .last_modified(DateTime::from_secs(last_modified_secs))
+                .e_tag("different_e_tag")
+                .build(),
+        )
+    }
+
+    fn has_sync_warning(stats_receiver: &async_channel::Receiver<SyncStatistics>) -> bool {
+        let mut found = false;
+        while let Ok(stats) = stats_receiver.try_recv() {
+            if matches!(stats, SyncWarning { .. }) {
+                found = true;
+            }
+        }
+        found
+    }
+
+    // Far in the future, so the target is always newer than the local source file.
+    const FUTURE_SECS: i64 = 32_503_680_000; // 3000-01-01
+
+    #[tokio::test]
+    async fn check_both_s3_not_aes256_mtime_mode_source_newer() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning, stats_receiver) = create_diff_detector(vec![
+            "s3sync",
+            "--check-mtime-and-etag",
+            "s3://dummy-source-bucket/dir1/",
+            "s3://dummy-target-bucket/dir1/",
+        ])
+        .await;
+
+        assert!(
+            diff_detector
+                .is_different(&build_source_object(2), &build_kms_head_object_output(1))
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(has_sync_warning(&stats_receiver));
+    }
+
+    #[tokio::test]
+    async fn check_both_s3_not_aes256_mtime_mode_target_newer() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning, stats_receiver) = create_diff_detector(vec![
+            "s3sync",
+            "--check-mtime-and-etag",
+            "s3://dummy-source-bucket/dir1/",
+            "s3://dummy-target-bucket/dir1/",
+        ])
+        .await;
+
+        assert!(
+            !diff_detector
+                .is_different(&build_source_object(1), &build_kms_head_object_output(1))
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(has_sync_warning(&stats_receiver));
+    }
+
+    #[tokio::test]
+    async fn check_both_s3_not_aes256_without_mtime_mode_source_newer() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning, stats_receiver) = create_diff_detector(vec![
+            "s3sync",
+            "s3://dummy-source-bucket/dir1/",
+            "s3://dummy-target-bucket/dir1/",
+        ])
+        .await;
+
+        assert!(
+            !diff_detector
+                .is_different(&build_source_object(2), &build_kms_head_object_output(1))
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(has_sync_warning(&stats_receiver));
+    }
+
+    #[tokio::test]
+    async fn check_target_s3_not_aes256_mtime_mode_source_newer() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning, stats_receiver) = create_diff_detector(vec![
+            "s3sync",
+            "--check-mtime-and-etag",
+            "./test_data/source/dir1/",
+            "s3://dummy-target-bucket/dir1/",
+        ])
+        .await;
+
+        assert!(
+            diff_detector
+                .is_different(&build_source_object(1), &build_kms_head_object_output(1))
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(has_sync_warning(&stats_receiver));
+    }
+
+    #[tokio::test]
+    async fn check_target_s3_not_aes256_mtime_mode_target_newer() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning, stats_receiver) = create_diff_detector(vec![
+            "s3sync",
+            "--check-mtime-and-etag",
+            "./test_data/source/dir1/",
+            "s3://dummy-target-bucket/dir1/",
+        ])
+        .await;
+
+        assert!(
+            !diff_detector
+                .is_different(
+                    &build_source_object(1),
+                    &build_kms_head_object_output(FUTURE_SECS)
+                )
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(has_sync_warning(&stats_receiver));
+    }
+
+    #[tokio::test]
+    async fn check_target_s3_not_aes256_without_mtime_mode_source_newer() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning, stats_receiver) = create_diff_detector(vec![
+            "s3sync",
+            "./test_data/source/dir1/",
+            "s3://dummy-target-bucket/dir1/",
+        ])
+        .await;
+
+        assert!(
+            !diff_detector
+                .is_different(&build_source_object(1), &build_kms_head_object_output(1))
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(has_sync_warning(&stats_receiver));
     }
 
     fn init_dummy_tracing_subscriber() {
