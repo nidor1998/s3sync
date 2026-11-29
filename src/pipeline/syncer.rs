@@ -960,11 +960,14 @@ impl ObjectSyncer {
                     None
                 };
 
+                let source_checksum_to_verify =
+                    self.source_checksum_to_verify(final_checksum, object.checksum_algorithm());
+
                 let put_object_output_result = self
                     .put_object(
                         key,
                         size as u64,
-                        final_checksum,
+                        source_checksum_to_verify,
                         get_object_output,
                         tagging,
                         object_checksum,
@@ -1532,6 +1535,34 @@ impl ObjectSyncer {
         Ok(Some(get_object_tagging_output))
     }
 
+    /// Returns the source checksum that the target storage verifies the transferred object with.
+    ///
+    /// The checksum of an S3 source object is calculated with the algorithm of that object. An S3
+    /// target can compare it only with a checksum of the same algorithm; otherwise there is no
+    /// source checksum to verify, and the target storage reports that the verification is skipped.
+    fn source_checksum_to_verify(
+        &self,
+        source_final_checksum: Option<String>,
+        source_checksum_algorithm: Option<&[ChecksumAlgorithm]>,
+    ) -> Option<String> {
+        // A local source calculates the checksum with the target algorithm, and a local target
+        // calculates the checksum of the file with the source algorithm.
+        if self.base.source.as_ref().unwrap().is_local_storage()
+            || self.base.target.as_ref().unwrap().is_local_storage()
+        {
+            return source_final_checksum;
+        }
+
+        let target_checksum_algorithm = self.base.config.additional_checksum_algorithm.as_ref()?;
+        // Only one algorithm supported
+        let source_checksum_algorithm = source_checksum_algorithm?.first()?;
+        if source_checksum_algorithm == target_checksum_algorithm {
+            source_final_checksum
+        } else {
+            None
+        }
+    }
+
     async fn get_final_checksum(
         &self,
         get_object_output: &GetObjectOutput,
@@ -1565,11 +1596,10 @@ impl ObjectSyncer {
         self.base.config.additional_checksum_mode.as_ref()?;
 
         // If range option is not specified, the final checksum is already calculated.
+        // It is the checksum of the source algorithm, like the one of the head object below:
+        // whether it is a full object checksum decides whether the object has object parts.
         if range.is_none() {
-            return get_additional_checksum(
-                get_object_output,
-                self.base.config.additional_checksum_algorithm.clone(),
-            );
+            return get_additional_checksum(get_object_output, additional_checksum_algorithm);
         }
 
         // if range option is specified, we need to get the final checksum from the head object.
@@ -4510,6 +4540,177 @@ mod tests {
 
         let not_versioning = S3syncObject::NotVersioning(Object::builder().key("key1").build());
         assert_eq!(event_source_version_id(&not_versioning), None);
+    }
+
+    // Credentials are accepted only for the storages that are S3.
+    fn build_checksum_test_config(storage_args: &[&'static str]) -> Config {
+        let mut args = vec!["s3sync"];
+        let storages = &storage_args[storage_args.len() - 2..];
+        if storages[0].starts_with("s3://") {
+            args.extend_from_slice(&[
+                "--source-access-key",
+                "source_access_key",
+                "--source-secret-access-key",
+                "source_secret_access_key",
+                "--source-region",
+                "us-east-1",
+            ]);
+        }
+        if storages[1].starts_with("s3://") {
+            args.extend_from_slice(&[
+                "--target-access-key",
+                "target_access_key",
+                "--target-secret-access-key",
+                "target_secret_access_key",
+                "--target-region",
+                "us-east-1",
+            ]);
+        }
+        args.extend_from_slice(storage_args);
+        Config::try_from(parse_from_args(args).unwrap()).unwrap()
+    }
+
+    fn crc64nvme_source_object() -> S3syncObject {
+        S3syncObject::NotVersioning(
+            Object::builder()
+                .key("key")
+                .size(6 * 1024 * 1024)
+                .checksum_algorithm(ChecksumAlgorithm::Crc64Nvme)
+                .build(),
+        )
+    }
+
+    #[tokio::test]
+    async fn get_final_checksum_without_range_uses_source_algorithm_for_local_target() {
+        init_dummy_tracing_subscriber();
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_path: &'static str =
+            Box::leak(format!("{}/", target_dir.path().to_str().unwrap()).into_boxed_str());
+        let config = build_checksum_test_config(&[
+            "--enable-additional-checksum",
+            "s3://source-bucket",
+            target_path,
+        ]);
+        let syncer = build_local_object_syncer(config, None).await;
+
+        // A multipart upload with a full object checksum, downloaded without a range.
+        let get_object_output = GetObjectOutput::builder()
+            .e_tag("\"0123456789abcdef0123456789abcdef-2\"")
+            .checksum_crc64_nvme("ZfX5vT9m/o8=")
+            .build();
+        let object = crc64nvme_source_object();
+
+        let final_checksum = syncer
+            .get_final_checksum(
+                &get_object_output,
+                None,
+                object.clone(),
+                object.checksum_algorithm(),
+            )
+            .await;
+
+        assert_eq!(final_checksum, Some("ZfX5vT9m/o8=".to_string()));
+        assert!(is_full_object_checksum(&final_checksum));
+    }
+
+    #[tokio::test]
+    async fn get_final_checksum_without_range_uses_source_algorithm_for_s3_target() {
+        init_dummy_tracing_subscriber();
+
+        let config = build_checksum_test_config(&[
+            "--enable-additional-checksum",
+            "--additional-checksum-algorithm",
+            "SHA256",
+            "s3://source-bucket",
+            "s3://target-bucket",
+        ]);
+        let syncer = build_local_object_syncer(config, None).await;
+
+        let get_object_output = GetObjectOutput::builder()
+            .e_tag("\"0123456789abcdef0123456789abcdef-2\"")
+            .checksum_crc64_nvme("ZfX5vT9m/o8=")
+            .build();
+        let object = crc64nvme_source_object();
+
+        // The source checksum decides whether the object has object parts, whatever the
+        // target algorithm is.
+        let final_checksum = syncer
+            .get_final_checksum(
+                &get_object_output,
+                None,
+                object.clone(),
+                object.checksum_algorithm(),
+            )
+            .await;
+        assert_eq!(final_checksum, Some("ZfX5vT9m/o8=".to_string()));
+
+        // But it cannot be compared with the SHA256 checksum of the target object.
+        assert_eq!(
+            syncer.source_checksum_to_verify(final_checksum, object.checksum_algorithm()),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn source_checksum_to_verify_requires_the_target_algorithm() {
+        init_dummy_tracing_subscriber();
+
+        let checksum = Some("ZfX5vT9m/o8=".to_string());
+
+        let config = build_checksum_test_config(&[
+            "--enable-additional-checksum",
+            "--additional-checksum-algorithm",
+            "CRC64NVME",
+            "s3://source-bucket",
+            "s3://target-bucket",
+        ]);
+        let syncer = build_local_object_syncer(config, None).await;
+        assert_eq!(
+            syncer
+                .source_checksum_to_verify(checksum.clone(), Some(&[ChecksumAlgorithm::Crc64Nvme])),
+            checksum
+        );
+        assert_eq!(
+            syncer.source_checksum_to_verify(checksum.clone(), Some(&[ChecksumAlgorithm::Sha256])),
+            None
+        );
+        assert_eq!(
+            syncer.source_checksum_to_verify(checksum.clone(), Some(&[])),
+            None
+        );
+        assert_eq!(
+            syncer.source_checksum_to_verify(checksum.clone(), None),
+            None
+        );
+
+        // A local target verifies the file with the source algorithm.
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_path: &'static str =
+            Box::leak(format!("{}/", target_dir.path().to_str().unwrap()).into_boxed_str());
+        let config = build_checksum_test_config(&[
+            "--enable-additional-checksum",
+            "s3://source-bucket",
+            target_path,
+        ]);
+        let syncer = build_local_object_syncer(config, None).await;
+        assert_eq!(
+            syncer.source_checksum_to_verify(checksum.clone(), Some(&[ChecksumAlgorithm::Sha256])),
+            checksum
+        );
+
+        // A local source calculates the checksum with the target algorithm.
+        let config = build_checksum_test_config(&[
+            "--additional-checksum-algorithm",
+            "SHA256",
+            "./test_data/source/dir1/",
+            "s3://target-bucket",
+        ]);
+        let syncer = build_local_object_syncer(config, None).await;
+        assert_eq!(
+            syncer.source_checksum_to_verify(checksum.clone(), None),
+            checksum
+        );
     }
 
     #[tokio::test]
