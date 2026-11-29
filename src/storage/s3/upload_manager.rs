@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
 use tokio::task;
 use tokio::task::JoinHandle;
-use tracing::{debug, trace, warn};
+use tracing::{debug, error, trace, warn};
 
 use crate::config::Config;
 use crate::storage;
@@ -453,6 +453,17 @@ impl UploadManager {
             } else {
                 return Err(e.context("PreprocessCallback before_upload() failed."));
             }
+        }
+
+        // This is checked after the preprocess callback, so that an object the callback cancels
+        // is still skipped. With --auto-chunksize, the parts of the source object are used, and
+        // S3 has already limited their number.
+        if !self.is_auto_chunksize_enabled() {
+            check_multipart_parts_count(
+                key,
+                self.source_total_size,
+                self.config.transfer_config.multipart_chunksize,
+            )?;
         }
 
         let create_multipart_upload_output = self
@@ -2456,6 +2467,29 @@ fn need_md5_digest(
         || *additional_checksum_algorithm == Some(ChecksumAlgorithm::Md5)
 }
 
+// The maximum number of parts of a multipart upload in S3.
+const MAX_MULTIPART_PARTS_COUNT: u64 = 10_000;
+
+// An upload with more parts than S3 allows fails at the part over the limit, and every retry fails
+// in the same way. So it must fail before the multipart upload is created.
+// The chunk size is not raised automatically, because it changes the ETag of the target object.
+fn check_multipart_parts_count(key: &str, source_total_size: u64, chunksize: u64) -> Result<()> {
+    let parts_count = source_total_size.div_ceil(chunksize);
+    if parts_count <= MAX_MULTIPART_PARTS_COUNT {
+        return Ok(());
+    }
+
+    let minimum_chunksize = source_total_size.div_ceil(MAX_MULTIPART_PARTS_COUNT);
+    let message = format!(
+        "the object requires {parts_count} parts, but S3 allows at most {MAX_MULTIPART_PARTS_COUNT} parts \
+         in a multipart upload: key={key}, object size={source_total_size} bytes, \
+         multipart chunksize={chunksize} bytes. \
+         Please specify a larger --multipart-chunksize (at least {minimum_chunksize} bytes)."
+    );
+    error!(key = key, message);
+    Err(anyhow!(message))
+}
+
 fn calculate_parts_count(
     multipart_threshold: i64,
     multipart_chunksize: i64,
@@ -3950,6 +3984,120 @@ mod tests {
             let error = result.unwrap_err();
             assert!(error.downcast_ref::<S3syncError>().is_none(), "{error:?}");
         }
+    }
+
+    // Source part reads fail, so that an upload stops right after its first part.
+    fn respond_to_upload_with_failing_source_get(request: &RecordedRequest) -> FakeResponse {
+        if request.method == "GET" {
+            return FakeResponse::xml(500, FAKE_S3_ERROR_RESPONSE);
+        }
+        respond_to_upload(request)
+    }
+
+    fn build_fake_s3_5mib_chunk_config(fake_s3: &FakeS3) -> Config {
+        build_fake_s3_source_and_target_config(
+            fake_s3,
+            &[
+                "--multipart-threshold",
+                "5MiB",
+                "--multipart-chunksize",
+                "5MiB",
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_fails_fast_when_more_than_10000_parts_are_required() {
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start_with(respond_to_upload_with_failing_source_get).await;
+        let config = build_fake_s3_5mib_chunk_config(&fake_s3);
+        let source_total_size = 10_000 * MIB5 as u64 + 1;
+        let mut upload_manager =
+            build_fake_s3_upload_manager(config, source_total_size, None).await;
+
+        let error = upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(vec![0u8; MIB5]),
+            )
+            .await
+            .unwrap_err();
+
+        let message = error.to_string();
+        assert!(message.contains("10000"), "{message}");
+        assert!(
+            message.contains(&source_total_size.to_string()),
+            "{message}"
+        );
+        assert!(message.contains(&MIB5.to_string()), "{message}");
+        assert!(message.contains("--multipart-chunksize"), "{message}");
+        // It is not retried, because a retry fails in the same way.
+        assert_eq!(error.downcast_ref::<S3syncError>(), None);
+        // CreateMultipartUpload has not been sent.
+        assert!(fake_s3.requests().is_empty());
+    }
+
+    struct CancelPreprocessCallback;
+
+    #[async_trait::async_trait]
+    impl crate::types::preprocess_callback::PreprocessCallback for CancelPreprocessCallback {
+        async fn preprocess_before_upload(
+            &mut self,
+            _key: &str,
+            _source_object: &GetObjectOutput,
+            _metadata: &mut UploadMetadata,
+        ) -> Result<()> {
+            Err(anyhow!(
+                crate::types::preprocess_callback::PreprocessError::Cancelled
+            ))
+        }
+    }
+
+    // An object that the preprocess callback cancels is skipped, even if it requires more parts
+    // than S3 allows.
+    #[tokio::test]
+    async fn multipart_upload_cancelled_by_preprocess_callback_skips_part_count_check() {
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start_with(respond_to_upload_with_failing_source_get).await;
+        let mut config = build_fake_s3_5mib_chunk_config(&fake_s3);
+        config
+            .preprocess_manager
+            .register_callback(CancelPreprocessCallback);
+        let source_total_size = 10_000 * MIB5 as u64 + 1;
+        let mut upload_manager =
+            build_fake_s3_upload_manager(config, source_total_size, None).await;
+
+        let put_object_output = upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(vec![0u8; MIB5]),
+            )
+            .await
+            .unwrap();
+
+        assert!(put_object_output.e_tag().is_none());
+        assert!(fake_s3.requests().is_empty());
+    }
+
+    #[test]
+    fn check_multipart_parts_count_test() {
+        const CHUNKSIZE: u64 = MIB5 as u64;
+
+        assert!(check_multipart_parts_count("key", 1, CHUNKSIZE).is_ok());
+        assert!(check_multipart_parts_count("key", 10_000 * CHUNKSIZE - 1, CHUNKSIZE).is_ok());
+        // Exactly 10000 parts are allowed.
+        assert!(check_multipart_parts_count("key", 10_000 * CHUNKSIZE, CHUNKSIZE).is_ok());
+
+        let message = check_multipart_parts_count("key", 10_000 * CHUNKSIZE + 1, CHUNKSIZE)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("10001 parts"), "{message}");
+        // The smallest chunk size that fits in 10000 parts is suggested.
+        assert!(message.contains("5242881"), "{message}");
     }
 
     fn init_dummy_tracing_subscriber() {
