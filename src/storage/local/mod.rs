@@ -1501,12 +1501,6 @@ impl StorageTrait for LocalStorage {
             return Err(anyhow!(SdkError::service_error(get_object_error, response)));
         }
 
-        // Check the file type before anything opens the path with a blocking open: the body
-        // stream and the checksum generation both open it, and opening a FIFO (for example, a
-        // file replaced with a FIFO after it was listed) blocks until a writer appears. This
-        // check does not block, and fails if the path is not a regular file.
-        let file_size = fs_util::get_file_size(&path).await?;
-
         let content_type = if self.config.no_guess_mime_type {
             None
         } else {
@@ -1557,11 +1551,11 @@ impl StorageTrait for LocalStorage {
                 "bytes {}-{}/{}",
                 file_range.offset,
                 file_range.offset + file_range.size - 1,
-                file_size
+                fs_util::get_file_size(&path).await?
             ));
         } else {
             body = Some(ByteStream::from_path(path.clone()).await?);
-            content_length = file_size as i64;
+            content_length = fs_util::get_file_size(&path).await? as i64;
             content_range = None;
         }
 
@@ -5865,14 +5859,26 @@ mod tests {
     }
 
     // If a FIFO was opened for reading, the open blocks until a writer appears. Open it for
-    // writing from a detached thread so that a blocked reader (and the runtime shutdown that
-    // waits for it) is released and the test fails instead of hanging.
+    // writing so that a blocked reader (and the runtime shutdown that waits for it) is released
+    // and the test fails instead of hanging.
+    //
+    // This runs synchronously, before the caller asserts: if it ran on a detached thread, the
+    // failing assertion could drop the temporary directory (and remove the FIFO) before the
+    // writer opened it, and the reader would stay blocked. The writer is opened with O_NONBLOCK,
+    // so that it never blocks itself: it fails with ENXIO if no reader is waiting, and otherwise
+    // succeeds at once. It is held open briefly so that the blocked reader wakes up while a
+    // writer exists.
     #[cfg(target_family = "unix")]
     fn release_fifo_readers(path: &Path) {
-        let path = path.to_path_buf();
-        std::thread::spawn(move || {
-            let _ = std::fs::OpenOptions::new().write(true).open(path);
-        });
+        use std::os::unix::fs::OpenOptionsExt;
+
+        if let Ok(_writer) = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 
     #[tokio::test]
