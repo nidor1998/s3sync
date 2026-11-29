@@ -1223,10 +1223,8 @@ impl LocalStorage {
                 .max_depth(max_depth)
             {
                 if let Err(e) = entry {
-                    if let Some(inner) = e.io_error() {
-                        if inner.kind() == io::ErrorKind::NotFound {
-                            continue;
-                        }
+                    if is_skipped_not_found_walkdir_error(&e, sync_with_delete) {
+                        continue;
                     }
 
                     let path = e
@@ -1480,10 +1478,8 @@ impl StorageTrait for LocalStorage {
 
         for entry in WalkDir::new(&walk_path).follow_links(self.config.follow_symlinks) {
             if let Err(e) = entry {
-                if let Some(inner) = e.io_error() {
-                    if inner.kind() == io::ErrorKind::NotFound {
-                        continue;
-                    }
+                if is_skipped_not_found_walkdir_error(&e, sync_with_delete) {
+                    continue;
                 }
 
                 let path = e
@@ -2109,6 +2105,31 @@ async fn simulate_not_found_test_case() {
             let _ = tokio::fs::remove_file(PathBuf::from(NOT_FOUND_TEST_FILE)).await;
         }
     }
+}
+
+/// Whether a WalkDir error only means that there is nothing to list at the path, so that the
+/// path is skipped without a warning.
+///
+/// A NotFound error is reported for a dangling symlink, and for a file or directory removed
+/// (or renamed) while the listing is running. A dangling symlink hides no file. A removed entry
+/// is skipped too, except in the source listing with --delete (`sync_with_delete`): the files may
+/// still exist elsewhere, e.g. in a renamed directory, and the incomplete listing would delete
+/// their objects from the target, so it goes through `is_fatal_walkdir_error()` instead.
+fn is_skipped_not_found_walkdir_error(error: &walkdir::Error, sync_with_delete: bool) -> bool {
+    let not_found = error
+        .io_error()
+        .is_some_and(|io_error| io_error.kind() == io::ErrorKind::NotFound);
+    if !not_found {
+        return false;
+    }
+    if !sync_with_delete {
+        return true;
+    }
+
+    // A dangling symlink itself still exists.
+    error
+        .path()
+        .is_some_and(|path| path.symlink_metadata().is_ok())
 }
 
 /// Decides whether a WalkDir error must fail the listing.
@@ -5329,6 +5350,84 @@ mod tests {
 
         assert!(result.is_err());
         assert!(cancellation_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn list_storage_vanished_directory_is_fatal_for_sync_with_delete() {
+        init_dummy_tracing_subscriber();
+
+        // The directory is removed (or renamed) after the storage has been created.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let vanished_dir = temp_dir.path().join("vanished");
+        let target_path = format!("{}/", vanished_dir.to_str().unwrap());
+
+        for max_parallel_listings in ["1", "16"] {
+            let config = build_parallel_listing_test_config(&target_path, max_parallel_listings);
+
+            // With --delete, an incomplete source listing must not drive deletions.
+            let cancellation_token = create_pipeline_cancellation_token();
+            let has_warning = Arc::new(AtomicBool::new(false));
+            let storage = build_local_storage_struct(
+                &config,
+                cancellation_token.clone(),
+                has_warning.clone(),
+            );
+            let (sender, receiver) = async_channel::bounded::<S3syncObject>(1000);
+            let result = storage.list_objects(&sender, 1000, false, true).await;
+            assert!(result.is_err());
+            assert!(cancellation_token.is_cancelled());
+            assert!(has_warning.load(Ordering::SeqCst));
+            assert_eq!(receiver.len(), 0);
+
+            // Without --delete, the vanished directory is skipped silently.
+            let cancellation_token = create_pipeline_cancellation_token();
+            let has_warning = Arc::new(AtomicBool::new(false));
+            let storage = build_local_storage_struct(
+                &config,
+                cancellation_token.clone(),
+                has_warning.clone(),
+            );
+            let (sender, receiver) = async_channel::bounded::<S3syncObject>(1000);
+            let result = storage.list_objects(&sender, 1000, true, false).await;
+            assert!(result.is_ok(), "{result:?}");
+            assert!(!cancellation_token.is_cancelled());
+            assert!(!has_warning.load(Ordering::SeqCst));
+            assert_eq!(receiver.len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn list_storage_dangling_symlink_is_not_fatal_for_sync_with_delete() {
+        init_dummy_tracing_subscriber();
+
+        use std::fs;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        fs::write(temp_dir.path().join("file.dat"), b"data").unwrap();
+        std::os::unix::fs::symlink("missing", temp_dir.path().join("dangling")).unwrap();
+
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+
+        for max_parallel_listings in ["1", "16"] {
+            let config = build_parallel_listing_test_config(&target_path, max_parallel_listings);
+            assert!(config.follow_symlinks);
+
+            // The dangling symlink hides no file, so the listing is complete without it.
+            let cancellation_token = create_pipeline_cancellation_token();
+            let has_warning = Arc::new(AtomicBool::new(false));
+            let storage = build_local_storage_struct(
+                &config,
+                cancellation_token.clone(),
+                has_warning.clone(),
+            );
+            let (sender, receiver) = async_channel::bounded::<S3syncObject>(1000);
+            let result = storage.list_objects(&sender, 1000, false, true).await;
+            assert!(result.is_ok(), "{result:?}");
+            assert!(!cancellation_token.is_cancelled());
+            assert!(!has_warning.load(Ordering::SeqCst));
+            assert_eq!(receiver.len(), 1);
+        }
     }
 
     #[tokio::test]
