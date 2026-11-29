@@ -59,6 +59,7 @@ mod rate_limit_objects;
 mod remove_modified_filter;
 mod report_annotations_sync_status;
 mod report_metadata_sync_status;
+mod report_sync_status;
 mod report_tagging_sync_status;
 mod request_payer;
 mod server_side_copy;
