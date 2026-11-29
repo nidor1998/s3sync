@@ -397,7 +397,7 @@ mod tests {
                 "--point-in-time",
                 "2021-01-01T00:00:00Z",
                 "--error-simulation-point",
-                "ObjectPointInTimePacker::receive_and_filter",
+                "ObjectPointInTimeResolver::receive_and_filter",
                 &source_bucket_url,
                 &target_bucket_url,
             ];
