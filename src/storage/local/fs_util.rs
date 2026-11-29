@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use aws_sdk_s3::primitives::DateTime;
 use regex::Regex;
 use tempfile::NamedTempFile;
-use tracing::debug;
+use tracing::{debug, warn};
 
 pub fn check_directory_traversal(key: &str) -> bool {
     key.split(['/', '\\']).any(segment_is_dot_traversal)
@@ -151,22 +151,56 @@ pub async fn create_temp_file_from_key(path: &Path, key: &str) -> Result<NamedTe
 ///   it;
 /// - otherwise, the mode that any new file created in that directory gets (0o666 restricted by
 ///   the umask, or by a default ACL).
+///
+/// The data is already written and verified at this point, so a failure to work out or apply the
+/// final mode does not fail the transfer: a warning is logged and the file is persisted with
+/// 0o600. This happens, for example, on filesystems that reject chmod (some FUSE, SMB/CIFS or
+/// vfat mounts) or when the probe file cannot be created because the disk or quota is full.
 pub fn persist_temp_file(temp_file: NamedTempFile, real_path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = match std::fs::symlink_metadata(real_path) {
-            Ok(metadata) if metadata.is_file() => metadata.permissions().mode() & 0o777,
-            _ => new_file_mode_in(temp_file.path().parent().unwrap_or(Path::new(".")))?,
-        };
-        temp_file
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(mode))
-            .context("std::fs::File::set_permissions() failed.")?;
+        let directory = temp_file.path().parent().unwrap_or(Path::new("."));
+        if let Some(mode) = final_mode(real_path, directory) {
+            if let Err(e) = temp_file
+                .as_file()
+                .set_permissions(std::fs::Permissions::from_mode(mode))
+            {
+                let path = real_path.to_string_lossy();
+                warn!(
+                    path = path.as_ref(),
+                    mode = format!("{mode:o}"),
+                    error = e.to_string(),
+                    "failed to set the file mode. the file is kept with mode 600."
+                );
+            }
+        }
     }
 
     temp_file.persist(real_path)?;
     Ok(())
+}
+
+/// Returns the final mode for a file that is persisted to `real_path` from a temporary file in
+/// `directory`, or `None` (after logging a warning) when it cannot be worked out.
+#[cfg(unix)]
+fn final_mode(real_path: &Path, directory: &Path) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::symlink_metadata(real_path) {
+        Ok(metadata) if metadata.is_file() => Some(metadata.permissions().mode() & 0o777),
+        _ => match new_file_mode_in(directory) {
+            Ok(mode) => Some(mode),
+            Err(e) => {
+                let path = real_path.to_string_lossy();
+                warn!(
+                    path = path.as_ref(),
+                    error = format!("{e:#}"),
+                    "failed to determine the mode for a new file. the file is kept with mode 600."
+                );
+                None
+            }
+        },
+    }
 }
 
 /// Returns the mode that a new file created with 0o666 in `directory` gets.
@@ -455,6 +489,29 @@ mod tests {
         persist_temp_file(temp_file, &existing_path).unwrap();
         assert_eq!(mode_of(&existing_path), 0o640);
         assert_eq!(std::fs::read(&existing_path).unwrap(), b"");
+    }
+
+    #[test]
+    #[cfg(target_family = "unix")]
+    fn final_mode_is_none_when_the_probe_fails() {
+        use std::os::unix::fs::PermissionsExt;
+
+        init_dummy_tracing_subscriber();
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing_directory = dir.path().join("missing");
+
+        // A new file whose mode cannot be probed is left as it is instead of failing.
+        assert_eq!(
+            final_mode(&dir.path().join("new.dat"), &missing_directory),
+            None
+        );
+
+        // An existing file does not need the probe.
+        let existing_path = dir.path().join("existing.dat");
+        std::fs::write(&existing_path, b"old").unwrap();
+        std::fs::set_permissions(&existing_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(final_mode(&existing_path, &missing_directory), Some(0o640));
     }
 
     #[tokio::test]
