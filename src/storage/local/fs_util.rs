@@ -193,7 +193,8 @@ pub fn remove_file_name_if_exist(path: PathBuf) -> PathBuf {
         return PathBuf::from(path_str);
     }
 
-    path.parent().unwrap().to_path_buf()
+    // An empty path (from a key consisting only of slashes) has no parent: it is the root.
+    path.parent().map(Path::to_path_buf).unwrap_or_default()
 }
 
 fn convert_os_specific_directory_char(key: &str) -> String {
@@ -729,6 +730,37 @@ mod tests {
                 .to_string(),
             ".\\dir1\\data\\".to_string()
         );
+    }
+
+    #[test]
+    fn remove_file_name_if_exist_empty_path() {
+        init_dummy_tracing_subscriber();
+
+        assert_eq!(
+            remove_file_name_if_exist(PathBuf::from("")),
+            PathBuf::from("")
+        );
+    }
+
+    #[tokio::test]
+    async fn create_directory_hierarchy_from_slash_only_key() {
+        init_dummy_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = PathBuf::from(format!(
+            "{}{}",
+            temp_dir.path().to_str().unwrap(),
+            std::path::MAIN_SEPARATOR
+        ));
+
+        // A key consisting only of slashes refers to the root directory, which exists.
+        for key in ["/", "//", "///"] {
+            assert!(
+                !create_directory_hierarchy_from_key(path.clone(), key)
+                    .await
+                    .unwrap()
+            );
+        }
     }
 
     #[test]

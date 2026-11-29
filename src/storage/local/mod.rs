@@ -5205,6 +5205,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn put_object_slash_only_key() {
+        init_dummy_tracing_subscriber();
+
+        let source_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let source_path = format!("{}/", source_dir.path().to_str().unwrap());
+        let target_path = format!("{}/", target_dir.path().to_str().unwrap());
+        let config = build_local_to_local_config(&[], source_path.as_str(), target_path.as_str());
+
+        let storage = create_boxed_storage(
+            &config,
+            config.target.clone(),
+            create_pipeline_cancellation_token(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+
+        // A key consisting only of slashes refers to the target root directory itself.
+        for key in ["/", "//"] {
+            for content_range in [None, Some("bytes 0-0/0".to_string())] {
+                let source_storage = create_boxed_storage(
+                    &config,
+                    config.source.clone(),
+                    create_pipeline_cancellation_token(),
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await;
+
+                storage
+                    .put_object(
+                        key,
+                        source_storage,
+                        0,
+                        None,
+                        GetObjectOutputBuilder::default()
+                            .last_modified(DateTime::from_secs(1))
+                            .content_length(0)
+                            .set_content_range(content_range)
+                            .build(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+
+        assert!(target_dir.path().is_dir());
+    }
+
+    #[tokio::test]
     async fn put_object_multipart_invalid_first_chunk_size() {
         init_dummy_tracing_subscriber();
 
