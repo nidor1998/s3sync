@@ -1177,6 +1177,20 @@ impl StorageTrait for S3Storage {
                 .map(|marker| marker.to_string());
         }
 
+        // A non-empty last page can also end the listing before all parts are collected (e.g.
+        // the object changed between pages), so check the reported total here as well.
+        if let Some(total) = total_parts_count
+            && usize::try_from(total) != Ok(object_parts.len())
+        {
+            return Err(anyhow!(
+                "get_object_attributes() returned {} object parts, but TotalPartsCount is {}. \
+                 key: {}",
+                object_parts.len(),
+                total,
+                key
+            ));
+        }
+
         Ok(object_parts)
     }
 
@@ -2908,6 +2922,48 @@ mod tests {
             let storage = create_replay_storage(&http_client, "1").await;
 
             assert!(get_parts(&storage).await.is_err());
+        }
+
+        #[tokio::test]
+        async fn get_object_parts_attributes_incomplete_parts_on_nonempty_last_page_is_error() {
+            init_dummy_tracing_subscriber();
+
+            // TotalPartsCount says 3 parts, but the listing ends after 2 parts, whether the last
+            // page omits IsTruncated or says false.
+            for last_paging in [
+                "<PartsCount>3</PartsCount>",
+                "<IsTruncated>false</IsTruncated>",
+            ] {
+                let first = object_parts_response(
+                    &[(1, 5)],
+                    "<PartsCount>3</PartsCount><NextPartNumberMarker>1</NextPartNumberMarker>",
+                );
+                let second = object_parts_response(&[(2, 5)], last_paging);
+                let http_client = ReplayHttpClient::new(vec![&first, &second]);
+                let storage = create_replay_storage(&http_client, "1").await;
+
+                assert!(get_parts(&storage).await.is_err());
+                assert_eq!(http_client.request_count(), 2);
+            }
+        }
+
+        #[tokio::test]
+        async fn get_object_parts_attributes_complete_parts_on_nonempty_last_page() {
+            init_dummy_tracing_subscriber();
+
+            let first = object_parts_response(
+                &[(1, 5)],
+                "<PartsCount>2</PartsCount><IsTruncated>true</IsTruncated><NextPartNumberMarker>1</NextPartNumberMarker>",
+            );
+            let second = object_parts_response(
+                &[(2, 5)],
+                "<PartsCount>2</PartsCount><IsTruncated>false</IsTruncated>",
+            );
+            let http_client = ReplayHttpClient::new(vec![&first, &second]);
+            let storage = create_replay_storage(&http_client, "1").await;
+
+            assert_eq!(get_parts(&storage).await.unwrap().len(), 2);
+            assert_eq!(http_client.request_count(), 2);
         }
 
         #[tokio::test]
