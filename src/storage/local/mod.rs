@@ -57,7 +57,7 @@ use crate::storage::{
     verify_content_range_total_size,
 };
 use crate::types::SyncStatistics::{ChecksumVerified, ETagVerified, SyncBytes, SyncWarning};
-use crate::types::error::S3syncError;
+use crate::types::error::{S3syncError, is_cancelled_error};
 use crate::types::event_callback::{EventData, EventType};
 use crate::types::token::PipelineCancellationToken;
 use crate::types::{
@@ -167,10 +167,10 @@ impl LocalStorage {
             let lossy_path = entry.path().to_string_lossy();
             let path = lossy_path.as_ref();
 
-            // The file has been removed after it was listed, so it is not a listing failure.
-            if e.downcast_ref::<io::Error>()
-                .is_some_and(|io_error| io_error.kind() == io::ErrorKind::NotFound)
-            {
+            // The file has been removed after it was listed. That is not a listing failure,
+            // except in the source listing with --delete: the file may have been moved to a
+            // directory that has already been listed, so the listing is incomplete.
+            if is_not_found_error(&e) && !sync_with_delete {
                 debug!(path = path, "skip vanished file.");
 
                 return Ok(false);
@@ -256,6 +256,92 @@ impl LocalStorage {
         }
 
         Ok(false)
+    }
+
+    /// Builds the object to send for a listed file, generating its ETag first if needed.
+    ///
+    /// Returns `None` if the file is skipped: it has been removed after it was listed, or reading
+    /// it failed and the failure is not fatal. A read failure is reported as a listing warning
+    /// with the same policy as `check_dir_entry()`. A removed file is not a listing failure,
+    /// except in the source listing with --delete (`sync_with_delete`), where it is a fatal
+    /// read failure: it may have been moved to a directory that has already been listed, so its
+    /// object must not be deleted from the target.
+    async fn build_listed_object(
+        &self,
+        entry: &DirEntry,
+        key: &str,
+        warn_as_error: bool,
+        sync_with_delete: bool,
+    ) -> Result<Option<Object>> {
+        let e = match self.try_build_listed_object(entry, key).await {
+            Ok(object) => return Ok(Some(object)),
+            Err(e) => e,
+        };
+
+        if is_cancelled_error(&e) {
+            return Err(e);
+        }
+
+        let lossy_path = entry.path().to_string_lossy();
+        let path = lossy_path.as_ref();
+
+        if is_not_found_error(&e) && !sync_with_delete {
+            debug!(path = path, "skip vanished file.");
+
+            return Ok(None);
+        }
+
+        let error = format!("{e:#}");
+
+        let message = "failed to read local file.";
+        let mut event_data = EventData::new(EventType::SYNC_WARNING);
+        event_data.key = Some(path.to_string());
+        event_data.message = Some(format!("{message}: {error}"));
+        self.config.event_manager.trigger_event(event_data).await;
+
+        self.send_stats(SyncWarning {
+            key: path.to_string(),
+        })
+        .await;
+        self.set_warning();
+
+        warn!(path = path, error = error, message);
+
+        if warn_as_error || sync_with_delete {
+            // Cancel here, not only in the caller: with --delete, the deletion stage must
+            // never start from an incomplete source listing.
+            self.cancellation_token.cancel();
+            return Err(e.context(format!("failed to read local file: {path}.")));
+        }
+
+        Ok(None)
+    }
+
+    async fn try_build_listed_object(&self, entry: &DirEntry, key: &str) -> Result<Object> {
+        let e_tag = if self.config.filter_config.check_etag
+            && !self.config.transfer_config.auto_chunksize
+            && !self.config.filter_config.remove_modified_filter
+            && self.config.filter_config.check_checksum_algorithm.is_none()
+        {
+            Some(
+                generate_e_tag_hash_from_path(
+                    &PathBuf::from(entry.path()),
+                    self.config.transfer_config.multipart_chunksize as usize,
+                    self.config.transfer_config.multipart_threshold as usize,
+                    self.cancellation_token.clone(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        build_object_from_dir_entry(
+            entry,
+            key,
+            e_tag,
+            self.config.additional_checksum_algorithm.clone(),
+        )
     }
 
     async fn exec_rate_limit_objects_per_sec(&self) {
@@ -1205,30 +1291,18 @@ impl LocalStorage {
                     let _ = self.do_cancel_simulation("LocalStorage::list_objects");
                 }
 
-                let e_tag = if self.config.filter_config.check_etag
-                    && !self.config.transfer_config.auto_chunksize
-                    && !self.config.filter_config.remove_modified_filter
-                    && self.config.filter_config.check_checksum_algorithm.is_none()
-                {
-                    Some(
-                        generate_e_tag_hash_from_path(
-                            &PathBuf::from(entry.as_ref().unwrap().path()),
-                            self.config.transfer_config.multipart_chunksize as usize,
-                            self.config.transfer_config.multipart_threshold as usize,
-                            self.cancellation_token.clone(),
-                        )
-                        .await?,
+                let Some(object) = self
+                    .build_listed_object(
+                        entry.as_ref().unwrap(),
+                        &path,
+                        warn_as_error,
+                        sync_with_delete,
                     )
-                } else {
-                    None
+                    .await?
+                else {
+                    continue;
                 };
-
-                let object = S3syncObject::NotVersioning(build_object_from_dir_entry(
-                    entry.as_ref().unwrap(),
-                    &path,
-                    e_tag,
-                    self.config.additional_checksum_algorithm.clone(),
-                ));
+                let object = S3syncObject::NotVersioning(object);
 
                 // This is special for test emulation.
                 #[allow(clippy::collapsible_if)]
@@ -1460,30 +1534,18 @@ impl StorageTrait for LocalStorage {
                 path = convert_windows_directory_char_to_slash(&path);
             }
 
-            let e_tag = if self.config.filter_config.check_etag
-                && !self.config.transfer_config.auto_chunksize
-                && !self.config.filter_config.remove_modified_filter
-                && self.config.filter_config.check_checksum_algorithm.is_none()
-            {
-                Some(
-                    generate_e_tag_hash_from_path(
-                        &PathBuf::from(entry.as_ref().unwrap().path()),
-                        self.config.transfer_config.multipart_chunksize as usize,
-                        self.config.transfer_config.multipart_threshold as usize,
-                        self.cancellation_token.clone(),
-                    )
-                    .await?,
+            let Some(object) = self
+                .build_listed_object(
+                    entry.as_ref().unwrap(),
+                    &path,
+                    warn_as_error,
+                    sync_with_delete,
                 )
-            } else {
-                None
+                .await?
+            else {
+                continue;
             };
-
-            let object = S3syncObject::NotVersioning(build_object_from_dir_entry(
-                entry.as_ref().unwrap(),
-                &path,
-                e_tag,
-                self.config.additional_checksum_algorithm.clone(),
-            ));
+            let object = S3syncObject::NotVersioning(object);
 
             // This is special for test emulation.
             #[allow(clippy::collapsible_if)]
@@ -2062,6 +2124,15 @@ fn is_fatal_walkdir_error(
     warn_as_error || (sync_with_delete && error.io_error().is_some())
 }
 
+/// Whether the error is a NotFound I/O error, which means that a listed file has been removed.
+fn is_not_found_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|io_error| io_error.kind() == io::ErrorKind::NotFound)
+    })
+}
+
 fn remove_local_path_prefix(path: &str, prefix: &str) -> String {
     if path == prefix {
         let path = PathBuf::from(path);
@@ -2076,23 +2147,38 @@ fn remove_local_path_prefix(path: &str, prefix: &str) -> String {
     without_prefix_path
 }
 
+/// Builds the object for a listed file. If the file has been removed after it was listed, the
+/// error is a NotFound I/O error (see `is_not_found_error()`), and the caller decides whether it
+/// is a listing failure.
 fn build_object_from_dir_entry(
     entry: &DirEntry,
     key: &str,
     e_tag: Option<String>,
     checksum_algorithm: Option<ChecksumAlgorithm>,
-) -> Object {
-    Object::builder()
+) -> Result<Object> {
+    let (size, modified) = entry
+        .metadata()
+        .map_err(io::Error::from)
+        .and_then(|metadata| Ok((metadata.len(), metadata.modified()?)))
+        .with_context(|| {
+            format!(
+                "failed to get metadata of a local file: {}",
+                entry.path().to_string_lossy()
+            )
+        })?;
+
+    Ok(Object::builder()
         .set_key(Some(key.to_string()))
-        .set_size(Some(
-            i64::try_from(entry.metadata().unwrap().len()).unwrap(),
-        ))
-        .set_last_modified(Some(DateTime::from(
-            entry.metadata().unwrap().modified().unwrap(),
-        )))
+        .set_size(Some(i64::try_from(size).with_context(|| {
+            format!(
+                "local file size is out of range: {}",
+                entry.path().to_string_lossy()
+            )
+        })?))
+        .set_last_modified(Some(DateTime::from(modified)))
         .set_e_tag(e_tag)
         .set_checksum_algorithm(checksum_algorithm.map(|algorithm| vec![algorithm]))
-        .build()
+        .build())
 }
 
 fn build_not_found_response() -> (HeadObjectError, Response<SdkBody>) {
@@ -2200,12 +2286,254 @@ mod tests {
 
         let mut entry_iter = WalkDir::new("./test_data/5byte.dat").into_iter();
         let entry = entry_iter.next().unwrap().unwrap();
-        let object = build_object_from_dir_entry(&entry, "test_data/5byte.dat", None, None);
+        let object =
+            build_object_from_dir_entry(&entry, "test_data/5byte.dat", None, None).unwrap();
 
         assert_eq!(object.key().unwrap(), "test_data/5byte.dat");
         assert_eq!(object.size().unwrap(), TEST_DATA_SIZE as i64);
         assert!(object.last_modified().is_some());
         assert!(object.checksum_algorithm().is_empty());
+    }
+
+    // On Windows, walkdir caches the metadata read while listing, so a vanished file is not
+    // noticed here.
+    #[test]
+    #[cfg(target_family = "unix")]
+    fn build_object_from_dir_entry_vanished_file() {
+        init_dummy_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("file.dat");
+        std::fs::write(&file_path, b"data").unwrap();
+
+        let entry = WalkDir::new(&file_path)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+
+        // The file is removed after it was listed.
+        std::fs::remove_file(&file_path).unwrap();
+
+        let object = build_object_from_dir_entry(&entry, "file.dat", None, None);
+        assert!(is_not_found_error(&object.unwrap_err()));
+    }
+
+    fn build_check_etag_test_config(target_path: &str) -> Config {
+        let args = vec![
+            "s3sync",
+            "--source-access-key",
+            "dummy_access_key",
+            "--source-secret-access-key",
+            "dummy_secret_access_key",
+            "--check-etag",
+            "s3://dummy-bucket",
+            target_path,
+        ];
+        Config::try_from(parse_from_args(args).unwrap()).unwrap()
+    }
+
+    // On Windows, a file cannot be removed while it is listed in the same way, and walkdir
+    // caches the metadata.
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn build_listed_object_check_etag_vanished_file() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        // A vanished file is skipped without a warning, even with warn-as-error, unless the
+        // listing decides what --delete deletes.
+        for (warn_as_error, sync_with_delete, expect_fatal) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, true),
+            (true, true, true),
+        ] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            let file_path = temp_dir.path().join("file.dat");
+            std::fs::write(&file_path, b"data").unwrap();
+
+            let entry = WalkDir::new(&file_path)
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap();
+
+            let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+            let config = build_check_etag_test_config(&target_path);
+            let has_warning = Arc::new(AtomicBool::new(false));
+            let cancellation_token = create_pipeline_cancellation_token();
+            let storage = build_local_storage_struct(
+                &config,
+                cancellation_token.clone(),
+                has_warning.clone(),
+            );
+
+            // The file is removed after it was listed, before its ETag is generated.
+            std::fs::remove_file(&file_path).unwrap();
+
+            let result = storage
+                .build_listed_object(&entry, "file.dat", warn_as_error, sync_with_delete)
+                .await;
+
+            if expect_fatal {
+                assert!(is_not_found_error(&result.unwrap_err()));
+            } else {
+                assert!(result.unwrap().is_none());
+            }
+            assert_eq!(has_warning.load(Ordering::SeqCst), expect_fatal);
+            assert_eq!(cancellation_token.is_cancelled(), expect_fatal);
+        }
+    }
+
+    // Without --check-etag, a vanished file is noticed when its metadata is read.
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn build_listed_object_vanished_file_is_fatal_with_delete() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("file.dat");
+        std::fs::write(&file_path, b"data").unwrap();
+
+        let entry = WalkDir::new(&file_path)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+        let args = vec![
+            "s3sync",
+            "--source-access-key",
+            "dummy_access_key",
+            "--source-secret-access-key",
+            "dummy_secret_access_key",
+            "s3://dummy-bucket",
+            &target_path,
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let cancellation_token = create_pipeline_cancellation_token();
+        let storage =
+            build_local_storage_struct(&config, cancellation_token.clone(), has_warning.clone());
+
+        std::fs::remove_file(&file_path).unwrap();
+
+        let result = storage
+            .build_listed_object(&entry, "file.dat", false, true)
+            .await;
+
+        assert!(is_not_found_error(&result.unwrap_err()));
+        assert!(has_warning.load(Ordering::SeqCst));
+        assert!(cancellation_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn build_listed_object_check_etag() {
+        init_dummy_tracing_subscriber();
+
+        let entry = WalkDir::new("./test_data/5byte.dat")
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+
+        let config = build_check_etag_test_config("./test_data/");
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let storage = build_local_storage_struct(
+            &config,
+            create_pipeline_cancellation_token(),
+            has_warning.clone(),
+        );
+
+        let object = storage
+            .build_listed_object(&entry, "5byte.dat", false, false)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(object.key().unwrap(), "5byte.dat");
+        assert!(object.e_tag().is_some());
+        assert!(!has_warning.load(Ordering::SeqCst));
+    }
+
+    // Reading a directory as a file fails with an I/O error other than NotFound.
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn build_listed_object_read_error_warning() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir_path = temp_dir.path().join("dir");
+        std::fs::create_dir(&dir_path).unwrap();
+
+        let entry = WalkDir::new(&dir_path).into_iter().next().unwrap().unwrap();
+
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+        let config = build_check_etag_test_config(&target_path);
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let cancellation_token = create_pipeline_cancellation_token();
+        let storage =
+            build_local_storage_struct(&config, cancellation_token.clone(), has_warning.clone());
+
+        let result = storage
+            .build_listed_object(&entry, "dir", false, false)
+            .await;
+
+        assert!(result.unwrap().is_none());
+        assert!(has_warning.load(Ordering::SeqCst));
+        assert!(!cancellation_token.is_cancelled());
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn build_listed_object_read_error_is_fatal_with_warn_as_error_or_delete() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let dir_path = temp_dir.path().join("dir");
+        std::fs::create_dir(&dir_path).unwrap();
+
+        let entry = WalkDir::new(&dir_path).into_iter().next().unwrap().unwrap();
+
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+        let config = build_check_etag_test_config(&target_path);
+
+        for (warn_as_error, sync_with_delete) in [(true, false), (false, true)] {
+            let has_warning = Arc::new(AtomicBool::new(false));
+            let cancellation_token = create_pipeline_cancellation_token();
+            let storage = build_local_storage_struct(
+                &config,
+                cancellation_token.clone(),
+                has_warning.clone(),
+            );
+
+            let result = storage
+                .build_listed_object(&entry, "dir", warn_as_error, sync_with_delete)
+                .await;
+
+            assert!(result.is_err());
+            assert!(has_warning.load(Ordering::SeqCst));
+            assert!(cancellation_token.is_cancelled());
+        }
+    }
+
+    #[test]
+    fn is_not_found_error_test() {
+        assert!(is_not_found_error(&anyhow!(io::Error::from(
+            io::ErrorKind::NotFound
+        ))));
+        assert!(is_not_found_error(
+            &anyhow!(io::Error::from(io::ErrorKind::NotFound)).context("context")
+        ));
+        assert!(!is_not_found_error(&anyhow!(io::Error::from(
+            io::ErrorKind::PermissionDenied
+        ))));
+        assert!(!is_not_found_error(&anyhow!("not an I/O error")));
     }
 
     #[test]
@@ -2219,7 +2547,8 @@ mod tests {
             "test_data/5byte.dat",
             None,
             Some(ChecksumAlgorithm::Sha256),
-        );
+        )
+        .unwrap();
         assert_eq!(object.key().unwrap(), "test_data/5byte.dat");
         assert_eq!(object.size().unwrap(), TEST_DATA_SIZE as i64);
         assert!(object.last_modified().is_some());
@@ -4565,11 +4894,9 @@ mod tests {
         ];
         let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
         let has_warning = Arc::new(AtomicBool::new(false));
-        let storage = build_local_storage_struct(
-            &config,
-            create_pipeline_cancellation_token(),
-            has_warning.clone(),
-        );
+        let cancellation_token = create_pipeline_cancellation_token();
+        let storage =
+            build_local_storage_struct(&config, cancellation_token.clone(), has_warning.clone());
 
         // The file is removed after it was listed.
         fs::remove_file(&file_path).unwrap();
@@ -4580,6 +4907,15 @@ mod tests {
         assert!(!result.unwrap());
         assert!(!warn_as_error_result.unwrap());
         assert!(!has_warning.load(Ordering::SeqCst));
+        assert!(!cancellation_token.is_cancelled());
+
+        // In the source listing with --delete, the file may have been moved to a directory that
+        // has already been listed, so its object must not be deleted from the target.
+        let sync_with_delete_result = storage.check_dir_entry(&entry, false, true).await;
+
+        assert!(sync_with_delete_result.is_err());
+        assert!(has_warning.load(Ordering::SeqCst));
+        assert!(cancellation_token.is_cancelled());
     }
 
     #[tokio::test]
