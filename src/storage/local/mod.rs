@@ -25,8 +25,6 @@ use aws_smithy_runtime_api::client::result::SdkError;
 use aws_smithy_runtime_api::http::{Response, StatusCode};
 use aws_smithy_types::body::SdkBody;
 use aws_smithy_types::byte_stream::Length;
-use futures_util::StreamExt;
-use futures_util::stream::FuturesUnordered;
 use leaky_bucket::RateLimiter;
 use std::error::Error;
 use std::future::Future;
@@ -52,6 +50,7 @@ use crate::storage::e_tag_verify::{
     generate_e_tag_hash_from_path, generate_e_tag_hash_from_path_with_auto_chunksize,
     is_multipart_upload_e_tag, verify_e_tag,
 };
+use crate::storage::s3::upload_manager::UploadPartTasks;
 use crate::storage::{
     Storage, StorageFactory, StorageTrait, convert_to_buf_byte_stream_with_callback,
     verify_content_range_total_size,
@@ -910,7 +909,7 @@ impl LocalStorage {
 
         let mut offset = 0;
         let mut part_number = 1;
-        let mut upload_parts_join_handles = FuturesUnordered::new();
+        let mut upload_part_tasks = UploadPartTasks::new();
         loop {
             let chunksize = if part_number == 1 {
                 first_chunk_content_length
@@ -956,6 +955,10 @@ impl LocalStorage {
                 .unwrap()
                 .parallel_upload_semaphore
                 .acquire_owned()
+                .await?;
+            // The permit may have been released by a part of this object that failed.
+            upload_part_tasks
+                .fail_if_part_failed(&self.cancellation_token)
                 .await?;
 
             let task: JoinHandle<Result<()>> = task::spawn(async move {
@@ -1083,7 +1086,7 @@ impl LocalStorage {
                 Ok(())
             });
 
-            upload_parts_join_handles.push(task);
+            upload_part_tasks.push(task);
 
             part_number += 1;
             offset += chunksize as u64;
@@ -1093,12 +1096,8 @@ impl LocalStorage {
             }
         }
 
-        while let Some(result) = upload_parts_join_handles.next().await {
-            result??;
-            if self.cancellation_token.is_cancelled() {
-                return Err(anyhow!(S3syncError::Cancelled));
-            }
-        }
+        // A failed part stops the other parts of the object.
+        upload_part_tasks.join_all(&self.cancellation_token).await?;
 
         file.flush().await?;
         drop(file);

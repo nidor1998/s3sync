@@ -59,7 +59,7 @@ const EXPRESS_ONEZONE_STORAGE_SUFFIX: &str = "--x-s3";
 mod client_builder;
 #[cfg(test)]
 pub(crate) mod fake_s3;
-mod upload_manager;
+pub(crate) mod upload_manager;
 
 pub struct S3StorageFactory {}
 
