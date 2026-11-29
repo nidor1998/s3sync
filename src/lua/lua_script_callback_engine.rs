@@ -126,6 +126,8 @@ impl LuaScriptCallbackEngine {
     }
 
     pub fn load_and_compile(&self, script: &str) -> Result<()> {
+        // The top-level chunk is subject to the same timeout as callbacks.
+        self.reset_deadline();
         self.engine
             .load(script)
             .exec()
@@ -189,5 +191,24 @@ mod tests {
         let func: mlua::Function = engine.get_engine().globals().get("add").unwrap();
         let result: i64 = func.call_async((1, 2)).await.unwrap();
         assert_eq!(result, 3);
+    }
+
+    #[cfg(feature = "lua_support")]
+    #[tokio::test]
+    async fn timeout_triggers_on_infinite_loop_at_top_level() {
+        let engine = LuaScriptCallbackEngine::new_without_os_io_libs(8 * 1024 * 1024, 100);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(engine.load_and_compile("while true do end"));
+        });
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("top-level Lua chunk was not interrupted by the callback timeout");
+        let err_msg = result.unwrap_err().to_string();
+        assert!(
+            err_msg.contains("timed out"),
+            "Expected timeout error, got: {}",
+            err_msg
+        );
     }
 }
