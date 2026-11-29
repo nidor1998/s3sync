@@ -78,6 +78,33 @@ impl ChecksumDiffDetector {
         })
     }
 
+    // With --check-mtime-and-additional-checksum, the modification time is checked first and
+    // the additional checksum only when the source is newer. If the checksum cannot be compared,
+    // fall back to the modification time so that a newer source is not skipped forever.
+    fn is_source_newer_in_mtime_mode(
+        &self,
+        head_source_object_output: &HeadObjectOutput,
+        head_target_object_output: &HeadObjectOutput,
+    ) -> bool {
+        if self
+            .config
+            .filter_config
+            .check_mtime_and_additional_checksum
+            .is_none()
+        {
+            return false;
+        }
+
+        match (
+            head_source_object_output.last_modified(),
+            head_target_object_output.last_modified(),
+        ) {
+            // GetObjectOutput doesn't have nanos
+            (Some(source), Some(target)) => target.secs() < source.secs(),
+            _ => false,
+        }
+    }
+
     async fn are_different_checksums(
         &self,
         key: &str,
@@ -134,6 +161,8 @@ impl ChecksumDiffDetector {
         );
         let checksum_algorithm = checksum_algorithm.unwrap().to_string();
 
+        let sync_by_mtime = self
+            .is_source_newer_in_mtime_mode(&head_source_object_output, head_target_object_output);
         if source_checksum.is_none() || target_checksum.is_none() {
             let mut event_data = EventData::new(EventType::SYNC_WARNING);
             event_data.key = Some(key.to_string());
@@ -154,7 +183,12 @@ impl ChecksumDiffDetector {
             event_data.target_last_modified = head_target_object_output.last_modified;
             event_data.source_size = head_source_object_output.content_length().map(|v| v as u64);
             event_data.target_size = head_target_object_output.content_length().map(|v| v as u64);
-            event_data.message = Some("Object filtered. Checksum not found.".to_string());
+            let message = if sync_by_mtime {
+                "Checksum not found. The source is newer, so the object will be synced."
+            } else {
+                "Object filtered. Checksum not found."
+            };
+            event_data.message = Some(message.to_string());
             self.config.event_manager.trigger_event(event_data).await;
 
             warn!(
@@ -169,7 +203,8 @@ impl ChecksumDiffDetector {
                 key = key,
                 source_version_id = source_version_id.clone().unwrap_or_default(),
                 target_version_id = head_target_object_output.version_id().unwrap_or_default(),
-                "Object filtered. Checksum not found."
+                "{}",
+                message
             );
 
             if self.config.report_sync_status {
@@ -199,7 +234,7 @@ impl ChecksumDiffDetector {
             self.target.send_stats(SyncWarning { key }).await;
             self.target.set_warning();
 
-            return Ok(false);
+            return Ok(sync_by_mtime);
         }
 
         // Different sizes always mean different content, even if the checksums match.
@@ -384,6 +419,8 @@ impl ChecksumDiffDetector {
             .map(to_rfc3339_millis)
             .unwrap_or_default();
 
+        let sync_by_mtime = self
+            .is_source_newer_in_mtime_mode(&head_source_object_output, head_target_object_output);
         if target_checksum.is_none() {
             self.target
                 .send_stats(SyncWarning {
@@ -409,7 +446,12 @@ impl ChecksumDiffDetector {
             event_data.target_last_modified = head_target_object_output.last_modified;
             event_data.source_size = head_source_object_output.content_length().map(|v| v as u64);
             event_data.target_size = head_target_object_output.content_length().map(|v| v as u64);
-            event_data.message = Some("Object filtered. Target checksum not found.".to_string());
+            let message = if sync_by_mtime {
+                "Target checksum not found. The source is newer, so the object will be synced."
+            } else {
+                "Object filtered. Target checksum not found."
+            };
+            event_data.message = Some(message.to_string());
             self.config.event_manager.trigger_event(event_data).await;
 
             warn!(
@@ -422,7 +464,8 @@ impl ChecksumDiffDetector {
                 source_size = head_source_object_output.content_length().unwrap(),
                 target_size = head_target_object_output.content_length().unwrap(),
                 key = key,
-                "Object filtered. Target checksum not found."
+                "{}",
+                message
             );
 
             if self.config.report_sync_status {
@@ -449,7 +492,7 @@ impl ChecksumDiffDetector {
                     .increment_checksum_unknown();
             }
 
-            return Ok(false);
+            return Ok(sync_by_mtime);
         }
 
         let full_object_checksum = is_full_object_checksum(&target_checksum);
@@ -675,6 +718,8 @@ impl ChecksumDiffDetector {
             .map(to_rfc3339_millis)
             .unwrap_or_default();
 
+        let sync_by_mtime = self
+            .is_source_newer_in_mtime_mode(&head_source_object_output, head_target_object_output);
         if source_checksum.is_none() {
             let mut event_data = EventData::new(EventType::SYNC_WARNING);
             event_data.key = Some(key.to_string());
@@ -694,7 +739,12 @@ impl ChecksumDiffDetector {
             event_data.target_last_modified = head_target_object_output.last_modified;
             event_data.source_size = head_source_object_output.content_length().map(|v| v as u64);
             event_data.target_size = head_target_object_output.content_length().map(|v| v as u64);
-            event_data.message = Some("Object filtered. Source checksum not found.".to_string());
+            let message = if sync_by_mtime {
+                "Source checksum not found. The source is newer, so the object will be synced."
+            } else {
+                "Object filtered. Source checksum not found."
+            };
+            event_data.message = Some(message.to_string());
             self.config.event_manager.trigger_event(event_data).await;
 
             warn!(
@@ -708,7 +758,8 @@ impl ChecksumDiffDetector {
                 target_size = head_target_object_output.content_length().unwrap(),
                 key = key,
                 source_version_id = source_version_id.clone().unwrap_or_default(),
-                "Object filtered. Source checksum not found."
+                "{}",
+                message
             );
 
             if self.config.report_sync_status {
@@ -738,7 +789,7 @@ impl ChecksumDiffDetector {
             self.target.send_stats(SyncWarning { key }).await;
             self.target.set_warning();
 
-            return Ok(false);
+            return Ok(sync_by_mtime);
         }
 
         let full_object_checksum = is_full_object_checksum(&source_checksum);
@@ -1214,6 +1265,221 @@ mod tests {
         assert!(
             diff_detector
                 .is_source_local_checksum_different_from_target_s3("6byte.dat", &head_object_output)
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    // The source storage is local storage so that head_object() succeeds without AWS.
+    // A local object has no additional checksum, so the source checksum is always missing.
+    async fn create_both_local_diff_detector(
+        check_option: &str,
+    ) -> (ChecksumDiffDetector, Arc<AtomicBool>) {
+        let args = vec![
+            "s3sync",
+            "--allow-both-local-storage",
+            check_option,
+            "CRC64NVME",
+            "./test_data/source/dir1/",
+            "./test_data/target/dir1/",
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let cancellation_token = create_pipeline_cancellation_token();
+        let (stats_sender, _) = async_channel::unbounded();
+        let has_warning = Arc::new(AtomicBool::new(false));
+
+        let StoragePair { target, source } = create_storage_pair(
+            config.clone(),
+            cancellation_token.clone(),
+            stats_sender,
+            has_warning.clone(),
+        )
+        .await;
+
+        (
+            ChecksumDiffDetector {
+                config: config.clone(),
+                source: dyn_clone::clone_box(&*(source)),
+                target: dyn_clone::clone_box(&*(target)),
+                sync_stats_report: Arc::new(Mutex::new(SyncStatsReport::default())),
+                cancellation_token: create_pipeline_cancellation_token(),
+            },
+            has_warning,
+        )
+    }
+
+    // Target object without additional checksum.
+    fn build_head_object_output_without_checksum(last_modified_secs: i64) -> HeadObjectOutput {
+        head_object::builders::HeadObjectOutputBuilder::default()
+            .set_content_length(Some(6))
+            .last_modified(DateTime::from_secs(last_modified_secs))
+            .e_tag("e_tag")
+            .build()
+    }
+
+    // Far in the future, so the target is always newer than the local source file.
+    const FUTURE_SECS: i64 = 32_503_680_000; // 3000-01-01
+
+    #[tokio::test]
+    async fn are_different_checksums_mtime_mode_checksum_missing_source_newer() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning) =
+            create_both_local_diff_detector("--check-mtime-and-additional-checksum").await;
+        let head_object_output = build_head_object_output_without_checksum(1);
+
+        assert!(
+            diff_detector
+                .are_different_checksums("6byte.dat", None, &head_object_output)
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn are_different_checksums_mtime_mode_checksum_missing_target_newer() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning) =
+            create_both_local_diff_detector("--check-mtime-and-additional-checksum").await;
+        let head_object_output = build_head_object_output_without_checksum(FUTURE_SECS);
+
+        assert!(
+            !diff_detector
+                .are_different_checksums("6byte.dat", None, &head_object_output)
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn are_different_checksums_checksum_missing_without_mtime_mode() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning) =
+            create_both_local_diff_detector("--check-additional-checksum").await;
+        let head_object_output = build_head_object_output_without_checksum(1);
+
+        assert!(
+            !diff_detector
+                .are_different_checksums("6byte.dat", None, &head_object_output)
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn is_source_local_checksum_mtime_mode_target_checksum_missing_source_newer() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning) =
+            create_both_local_diff_detector("--check-mtime-and-additional-checksum").await;
+        let head_object_output = build_head_object_output_without_checksum(1);
+
+        assert!(
+            diff_detector
+                .is_source_local_checksum_different_from_target_s3("6byte.dat", &head_object_output)
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn is_source_local_checksum_mtime_mode_target_checksum_missing_target_newer() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning) =
+            create_both_local_diff_detector("--check-mtime-and-additional-checksum").await;
+        let head_object_output = build_head_object_output_without_checksum(FUTURE_SECS);
+
+        assert!(
+            !diff_detector
+                .is_source_local_checksum_different_from_target_s3("6byte.dat", &head_object_output)
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn is_source_local_checksum_target_checksum_missing_without_mtime_mode() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning) =
+            create_both_local_diff_detector("--check-additional-checksum").await;
+        let head_object_output = build_head_object_output_without_checksum(1);
+
+        assert!(
+            !diff_detector
+                .is_source_local_checksum_different_from_target_s3("6byte.dat", &head_object_output)
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn is_target_local_checksum_mtime_mode_source_checksum_missing_source_newer() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning) =
+            create_both_local_diff_detector("--check-mtime-and-additional-checksum").await;
+        let head_object_output = build_head_object_output_without_checksum(1);
+
+        assert!(
+            diff_detector
+                .is_target_local_checksum_different_from_source_s3(
+                    "6byte.dat",
+                    None,
+                    &head_object_output,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn is_target_local_checksum_mtime_mode_source_checksum_missing_target_newer() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning) =
+            create_both_local_diff_detector("--check-mtime-and-additional-checksum").await;
+        let head_object_output = build_head_object_output_without_checksum(FUTURE_SECS);
+
+        assert!(
+            !diff_detector
+                .is_target_local_checksum_different_from_source_s3(
+                    "6byte.dat",
+                    None,
+                    &head_object_output,
+                )
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn is_target_local_checksum_source_checksum_missing_without_mtime_mode() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning) =
+            create_both_local_diff_detector("--check-additional-checksum").await;
+        let head_object_output = build_head_object_output_without_checksum(1);
+
+        assert!(
+            !diff_detector
+                .is_target_local_checksum_different_from_source_s3(
+                    "6byte.dat",
+                    None,
+                    &head_object_output,
+                )
                 .await
                 .unwrap()
         );
