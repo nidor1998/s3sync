@@ -557,7 +557,42 @@ impl ObjectSyncer {
 
         for object in objects_to_sync {
             if self.base.config.enable_versioning {
-                self.sync_or_delete_object(object.clone(), None).await?;
+                let result = self.sync_or_delete_object(object.clone(), None).await;
+                if let Err(e) = result {
+                    // With --warn-as-error, the caller reports the error and stops the sync.
+                    if !is_no_such_version_error(&e) || self.base.config.warn_as_error {
+                        return Err(e);
+                    }
+
+                    // Only this version has been removed after the listing, e.g. by a lifecycle
+                    // rule: the later versions of the key must still be synced.
+                    self.base
+                        .send_stats(SyncWarning {
+                            key: object.key().to_string(),
+                        })
+                        .await;
+                    self.base.set_warning();
+
+                    let message = "object version not found. skipping.";
+                    warn!(
+                        worker_index = self.worker_index,
+                        key = object.key(),
+                        version_id = object.version_id(),
+                        error = e.to_string(),
+                        source = e.source(),
+                        message
+                    );
+
+                    let mut event_data = EventData::new(EventType::SYNC_WARNING);
+                    event_data.key = Some(object.key().to_string());
+                    event_data.source_version_id = event_source_version_id(&object);
+                    event_data.message = Some(message.to_string());
+                    self.base
+                        .config
+                        .event_manager
+                        .trigger_event(event_data)
+                        .await;
+                }
             } else {
                 // If point-in-time is enabled, head_object_checker may be used.
                 self.sync_object(object).await?;
@@ -2820,13 +2855,24 @@ fn is_force_sdk_retryable_error<E, R>(e: &SdkError<E, R>) -> bool {
     )
 }
 
+// The listed version has been removed, e.g. by a lifecycle rule. NoSuchVersion has no modeled
+// error, so the code is compared.
+fn is_no_such_version_error(result: &Error) -> bool {
+    if let Some(SdkError::ServiceError(e)) =
+        result.downcast_ref::<SdkError<GetObjectError, Response<SdkBody>>>()
+    {
+        return e.err().meta().code() == Some("NoSuchVersion");
+    }
+
+    false
+}
+
 fn is_not_found_error(result: &Error) -> bool {
     if let Some(SdkError::ServiceError(e)) =
         result.downcast_ref::<SdkError<GetObjectError, Response<SdkBody>>>()
     {
-        // NoSuchVersion: the listed version has been removed, e.g. by a lifecycle rule. Like a
-        // removed key, it is skipped. It has no modeled error, so the code is compared.
-        if e.err().is_no_such_key() || e.err().meta().code() == Some("NoSuchVersion") {
+        // Like a removed key, a removed version is skipped.
+        if e.err().is_no_such_key() || is_no_such_version_error(result) {
             return true;
         }
     }
@@ -4426,6 +4472,157 @@ mod tests {
             }
         }
         assert!(completed, "SyncComplete was not reported");
+    }
+
+    // Syncs a key whose first version has been removed after the listing, and returns the
+    // result, whether a warning has been set, and the methods and targets of the requests.
+    async fn sync_versions_with_removed_first_version(
+        extra_args: &[&str],
+    ) -> (Result<()>, bool, Vec<(String, String)>) {
+        use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
+
+        let fake_s3 = FakeS3::start_with(|request| {
+            if request.method == "GET" && request.target.starts_with("/source-bucket/key") {
+                return FakeResponse::xml(
+                    404,
+                    "<Error><Code>NoSuchVersion</Code>\
+                     <Message>The specified version does not exist.</Message></Error>",
+                );
+            }
+            // The target has no version of the key yet.
+            if request.method == "GET" && request.target.starts_with("/target-bucket") {
+                return FakeResponse::xml(200, "<ListVersionsResult></ListVersionsResult>");
+            }
+            if request.method == "DELETE" {
+                return FakeResponse::xml(204, "");
+            }
+            FakeResponse::xml(500, "<Error><Code>InternalError</Code></Error>")
+        })
+        .await;
+
+        let mut args = vec![
+            "s3sync",
+            "--source-access-key",
+            "source_access_key",
+            "--source-secret-access-key",
+            "source_secret_access_key",
+            "--source-region",
+            "us-east-1",
+            "--source-endpoint-url",
+            fake_s3.endpoint_url.as_str(),
+            "--source-force-path-style",
+            "--target-access-key",
+            "target_access_key",
+            "--target-secret-access-key",
+            "target_secret_access_key",
+            "--target-region",
+            "us-east-1",
+            "--target-endpoint-url",
+            fake_s3.endpoint_url.as_str(),
+            "--target-force-path-style",
+            "--aws-max-attempts",
+            "1",
+            "--enable-versioning",
+        ];
+        args.extend_from_slice(extra_args);
+        args.extend_from_slice(&["s3://source-bucket", "s3://target-bucket"]);
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+
+        let cancellation_token = create_pipeline_cancellation_token();
+        let (stats_sender, _stats_receiver) = async_channel::unbounded();
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let StoragePair { source, target } = create_storage_pair(
+            config.clone(),
+            cancellation_token.clone(),
+            stats_sender,
+            has_warning.clone(),
+        )
+        .await;
+        let syncer = ObjectSyncer::new(
+            Stage::new(
+                config,
+                Some(dyn_clone::clone_box(&*source)),
+                Some(dyn_clone::clone_box(&*target)),
+                None,
+                None,
+                cancellation_token,
+                has_warning.clone(),
+            ),
+            0,
+            Arc::new(Mutex::new(SyncStatsReport::default())),
+            None,
+        );
+
+        let removed_version = S3syncObject::Versioning(
+            aws_sdk_s3::types::ObjectVersion::builder()
+                .key("key")
+                .version_id("version1")
+                .size(1)
+                .e_tag("\"0123456789abcdef0123456789abcdef\"")
+                .last_modified(DateTime::from_secs(1))
+                .build(),
+        );
+        let delete_marker = S3syncObject::DeleteMarker(
+            aws_sdk_s3::types::DeleteMarkerEntry::builder()
+                .key("key")
+                .version_id("version2")
+                .last_modified(DateTime::from_secs(2))
+                .build(),
+        );
+        let packed =
+            crate::types::pack_object_versions("key", &vec![removed_version, delete_marker]);
+
+        let result = syncer.sync_object_with_force_retry(packed).await;
+
+        let requests = fake_s3
+            .requests()
+            .into_iter()
+            .map(|request| (request.method, request.target))
+            .collect();
+        (
+            result,
+            has_warning.load(std::sync::atomic::Ordering::SeqCst),
+            requests,
+        )
+    }
+
+    #[tokio::test]
+    async fn sync_object_versions_continues_after_a_removed_version() {
+        init_dummy_tracing_subscriber();
+
+        let (result, has_warning, requests) = sync_versions_with_removed_first_version(&[]).await;
+
+        assert!(result.is_ok());
+        assert!(has_warning);
+        assert!(
+            requests
+                .iter()
+                .any(|(method, target)| method == "GET" && target.contains("versionId=version1")),
+            "the removed version was not requested: {requests:?}"
+        );
+        // The delete marker that follows the removed version is still synced.
+        assert!(
+            requests
+                .iter()
+                .any(|(method, target)| method == "DELETE"
+                    && target.starts_with("/target-bucket/key")),
+            "the later version was not synced: {requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_object_versions_stops_at_a_removed_version_with_warn_as_error() {
+        init_dummy_tracing_subscriber();
+
+        let (result, has_warning, requests) =
+            sync_versions_with_removed_first_version(&["--warn-as-error"]).await;
+
+        assert!(result.is_err());
+        assert!(has_warning);
+        assert!(
+            !requests.iter().any(|(method, _)| method == "DELETE"),
+            "a later version was synced after the error: {requests:?}"
+        );
     }
 
     async fn build_local_object_syncer(
