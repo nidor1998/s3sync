@@ -2292,7 +2292,12 @@ impl UploadManager {
         source_content_length: u64,
         target_content_length: u64,
     ) {
-        if self.config.additional_checksum_mode.is_some() && source_checksum.is_none() {
+        // Without a target algorithm, the target storage calculates no additional checksum, so
+        // there is no verification to skip.
+        if self.config.additional_checksum_mode.is_some()
+            && self.config.additional_checksum_algorithm.is_some()
+            && source_checksum.is_none()
+        {
             self.send_stats(SyncWarning {
                 key: key.to_string(),
             })
@@ -3166,6 +3171,58 @@ mod tests {
             None,
             has_warning,
         )
+    }
+
+    // Validates an object whose source checksum cannot be compared with the target checksum and
+    // returns whether a warning was reported.
+    async fn validate_checksum_without_source_checksum_warns(extra_args: &[&str]) -> bool {
+        let fake_s3 = FakeS3::start(|_| (500, "")).await;
+        let config = build_fake_s3_config(&fake_s3, extra_args);
+        let mut upload_manager = build_fake_s3_upload_manager(config, 1024, None).await;
+
+        upload_manager
+            .validate_checksum(
+                "key",
+                None,
+                None,
+                &Some("\"0123456789abcdef0123456789abcdef-2\"".to_string()),
+                &Some("\"0123456789abcdef0123456789abcdef-2\"".to_string()),
+                true,
+                None,
+                None,
+                None,
+                1024,
+                1024,
+            )
+            .await;
+
+        assert!(fake_s3.requests().is_empty());
+        upload_manager.has_warning.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn validate_checksum_without_target_algorithm_does_not_warn() {
+        init_dummy_tracing_subscriber();
+
+        // The target calculates no additional checksum, so there is nothing to verify.
+        assert!(
+            !validate_checksum_without_source_checksum_warns(&["--enable-additional-checksum"])
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_checksum_with_different_target_algorithm_warns() {
+        init_dummy_tracing_subscriber();
+
+        assert!(
+            validate_checksum_without_source_checksum_warns(&[
+                "--enable-additional-checksum",
+                "--additional-checksum-algorithm",
+                "SHA256",
+            ])
+            .await
+        );
     }
 
     fn build_source_get_object_output(body: Vec<u8>) -> GetObjectOutput {
