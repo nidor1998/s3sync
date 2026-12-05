@@ -1981,6 +1981,152 @@ mod tests {
         assert!(pipeline.has_error());
     }
 
+    // Runs a sync with --delete from `source` on a fake S3, which lists `listed_keys`, to the
+    // local directory `target_dir`, and returns the number of requests other than listings.
+    async fn run_delete_from_fake_s3_prefix(
+        source: &str,
+        listed_keys: &'static [&'static str],
+        target_dir: &std::path::Path,
+    ) -> usize {
+        use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
+
+        let fake_s3 = FakeS3::start_with(move |request| {
+            if request.method == "GET" && request.target.contains("list-type=2") {
+                let contents: String = listed_keys
+                    .iter()
+                    .map(|key| {
+                        format!(
+                            "<Contents><Key>{key}</Key>\
+                             <LastModified>2020-01-01T00:00:00.000Z</LastModified>\
+                             <ETag>&quot;0123456789abcdef0123456789abcdef&quot;</ETag>\
+                             <Size>1</Size><StorageClass>STANDARD</StorageClass></Contents>"
+                        )
+                    })
+                    .collect();
+                return FakeResponse::xml(
+                    200,
+                    &format!(
+                        "<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+                    ),
+                );
+            }
+            FakeResponse::xml(500, "<Error><Code>InternalError</Code></Error>")
+        })
+        .await;
+
+        let target_path = format!("{}/", target_dir.to_str().unwrap());
+        let args = vec![
+            "s3sync",
+            "--source-access-key",
+            "source_access_key",
+            "--source-secret-access-key",
+            "source_secret_access_key",
+            "--source-region",
+            "us-east-1",
+            "--source-endpoint-url",
+            fake_s3.endpoint_url.as_str(),
+            "--source-force-path-style",
+            "--aws-max-attempts",
+            "1",
+            "--force-retry-count",
+            "1",
+            "--force-retry-interval-milliseconds",
+            "1",
+            "--delete",
+            source,
+            target_path.as_str(),
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+
+        let mut pipeline = Pipeline::new(config, create_pipeline_cancellation_token()).await;
+        pipeline.run().await;
+        assert!(!pipeline.has_error());
+
+        fake_s3
+            .requests()
+            .iter()
+            .filter(|request| !request.target.contains("list-type=2"))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn delete_keeps_local_files_of_an_s3_prefix_without_trailing_slash() {
+        init_dummy_tracing_subscriber();
+
+        // Synced before from s3://source-bucket/dir, where the keys are "/a" and "/sub/b".
+        let target_dir = tempfile::tempdir().unwrap();
+        std::fs::write(target_dir.path().join("a"), "a").unwrap();
+        std::fs::create_dir(target_dir.path().join("sub")).unwrap();
+        std::fs::write(target_dir.path().join("sub").join("b"), "b").unwrap();
+
+        let other_requests = run_delete_from_fake_s3_prefix(
+            "s3://source-bucket/dir",
+            &["dir/a", "dir/sub/b"],
+            target_dir.path(),
+        )
+        .await;
+
+        assert!(target_dir.path().join("a").exists());
+        assert!(target_dir.path().join("sub").join("b").exists());
+        // The local files are newer than the source objects, so nothing is downloaded again.
+        assert_eq!(other_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_keeps_local_files_of_s3_keys_with_repeated_slashes() {
+        init_dummy_tracing_subscriber();
+
+        // The key "sub//b" is stored in the local file "sub/b".
+        let target_dir = tempfile::tempdir().unwrap();
+        std::fs::write(target_dir.path().join("a"), "a").unwrap();
+        std::fs::create_dir(target_dir.path().join("sub")).unwrap();
+        std::fs::write(target_dir.path().join("sub").join("b"), "b").unwrap();
+
+        let other_requests = run_delete_from_fake_s3_prefix(
+            "s3://source-bucket/dir/",
+            &["dir/a", "dir/sub//b"],
+            target_dir.path(),
+        )
+        .await;
+
+        assert!(target_dir.path().join("a").exists());
+        assert!(target_dir.path().join("sub").join("b").exists());
+        assert_eq!(other_requests, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_removes_local_files_missing_in_an_s3_prefix_without_trailing_slash() {
+        init_dummy_tracing_subscriber();
+
+        let target_dir = tempfile::tempdir().unwrap();
+        std::fs::write(target_dir.path().join("a"), "a").unwrap();
+        std::fs::write(target_dir.path().join("removed"), "removed").unwrap();
+
+        run_delete_from_fake_s3_prefix("s3://source-bucket/dir", &["dir/a"], target_dir.path())
+            .await;
+
+        assert!(target_dir.path().join("a").exists());
+        assert!(!target_dir.path().join("removed").exists());
+    }
+
+    #[tokio::test]
+    async fn delete_does_not_panic_when_two_s3_keys_share_a_local_file() {
+        init_dummy_tracing_subscriber();
+
+        // With the prefix "dir", the keys are "a" and "/a": both are stored in the local file "a".
+        let target_dir = tempfile::tempdir().unwrap();
+        std::fs::write(target_dir.path().join("a"), "a").unwrap();
+
+        run_delete_from_fake_s3_prefix(
+            "s3://source-bucket/dir",
+            &["dir/a", "dira"],
+            target_dir.path(),
+        )
+        .await;
+
+        assert!(target_dir.path().join("a").exists());
+    }
+
     fn init_dummy_tracing_subscriber() {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(
