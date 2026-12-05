@@ -2126,11 +2126,15 @@ fn is_skipped_not_found_walkdir_error(error: &walkdir::Error, sync_with_delete: 
         return true;
     }
 
-    // A dangling symlink itself still exists. Anything else at the path, e.g. a directory moved
-    // there after the listed one vanished, may have files that have not been listed.
+    // A dangling symlink itself still exists, but its target does not. Anything else at the path,
+    // e.g. a directory or a working symlink moved there after the listed one vanished, may have
+    // files that have not been listed.
     error.path().is_some_and(|path| {
         path.symlink_metadata()
             .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            && path
+                .metadata()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     })
 }
 
@@ -5464,6 +5468,20 @@ mod tests {
                 .unwrap_err();
 
             assert!(is_skipped_not_found_walkdir_error(&error, true));
+            assert!(is_skipped_not_found_walkdir_error(&error, false));
+
+            // A working symlink moved to the path of a vanished directory, e.g. with
+            // --follow-symlinks, links to files that have not been listed.
+            let replaced_by_symlink = temp_dir.path().join("replaced_by_symlink");
+            let error = walkdir::WalkDir::new(&replaced_by_symlink)
+                .follow_links(true)
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap_err();
+            std::os::unix::fs::symlink(&replaced_dir, &replaced_by_symlink).unwrap();
+
+            assert!(!is_skipped_not_found_walkdir_error(&error, true));
             assert!(is_skipped_not_found_walkdir_error(&error, false));
         }
     }
