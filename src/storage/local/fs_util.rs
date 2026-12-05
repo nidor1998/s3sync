@@ -349,14 +349,27 @@ pub fn remove_root_slash(key: &str) -> String {
 ///
 /// Leading slashes are removed when the file is written (see `key_to_file_path()`), and the file
 /// system ignores repeated slashes, so the keys "/dir//file" and "dir/file" are the same file.
+///
+/// On Windows, a backslash in a key is a directory separator of the file's path as well, and the
+/// local storage lists it as a slash, so the keys "dir\\file" and "dir/file" are the same file.
 pub fn key_listed_by_local_storage(key: &str) -> Cow<'_, str> {
-    if !key.starts_with('/') && !key.contains("//") {
+    listed_key(key, cfg!(windows))
+}
+
+fn listed_key(key: &str, backslash_is_separator: bool) -> Cow<'_, str> {
+    let is_separator = |c: char| c == '/' || (backslash_is_separator && c == '\\');
+
+    let has_backslash = backslash_is_separator && key.contains('\\');
+    if !key.starts_with('/') && !key.contains("//") && !has_backslash {
         return Cow::Borrowed(key);
     }
 
     let mut listed_key = String::with_capacity(key.len());
-    for c in key.trim_start_matches('/').chars() {
-        if c == '/' && listed_key.ends_with('/') {
+    for c in key.trim_start_matches(is_separator).chars() {
+        if is_separator(c) {
+            if !listed_key.ends_with('/') {
+                listed_key.push('/');
+            }
             continue;
         }
         listed_key.push(c);
@@ -431,6 +444,36 @@ mod tests {
             key_listed_by_local_storage("dir/file"),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn key_listed_by_local_storage_backslash_test() {
+        init_dummy_tracing_subscriber();
+
+        // On Windows, a backslash in a key is a directory separator of the file's path, and
+        // the local storage lists it as a slash.
+        assert_eq!(listed_key("dir\\file", true), "dir/file");
+        assert_eq!(listed_key("dir\\sub/file", true), "dir/sub/file");
+        assert_eq!(listed_key("\\file", true), "file");
+        assert_eq!(listed_key("/\\dir\\\\sub/\\file", true), "dir/sub/file");
+        assert_eq!(listed_key("dir\\", true), "dir/");
+        assert_eq!(listed_key("//dir//file", true), "dir/file");
+        assert!(matches!(listed_key("dir/file", true), Cow::Borrowed(_)));
+
+        // Elsewhere, a backslash is an ordinary character of a file name.
+        assert_eq!(listed_key("dir\\file", false), "dir\\file");
+        assert_eq!(listed_key("\\file", false), "\\file");
+        assert_eq!(listed_key("/dir\\\\file", false), "dir\\\\file");
+        assert!(matches!(listed_key("dir\\file", false), Cow::Borrowed(_)));
+
+        assert_eq!(
+            key_listed_by_local_storage("dir\\file"),
+            if cfg!(windows) {
+                "dir/file"
+            } else {
+                "dir\\file"
+            }
+        );
     }
 
     #[test]
