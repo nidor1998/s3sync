@@ -166,7 +166,8 @@ impl HeadObjectChecker {
             let diff_detector = if self.config.filter_config.check_size {
                 SizeDiffDetector::boxed_new(self.config.clone())
             } else if (self.config.filter_config.check_etag
-                && (self.config.head_each_target || self.config.transfer_config.auto_chunksize))
+                && (!self.is_e_tag_checked_by_modified_filter()
+                    || self.config.transfer_config.auto_chunksize))
                 || self.config.filter_config.check_mtime_and_etag
             {
                 ETagDiffDetector::boxed_new(
@@ -251,6 +252,14 @@ impl HeadObjectChecker {
             self.config.sync_latest_tagging,
             self.config.sync_latest_object_annotations,
         )
+    }
+
+    // The modified filter compares the ETags only with a listing of the target. These options
+    // check each object with HeadObject instead, so the ETags are compared here.
+    fn is_e_tag_checked_by_modified_filter(&self) -> bool {
+        !(self.config.head_each_target
+            || self.config.sync_latest_tagging
+            || self.config.sync_latest_object_annotations)
     }
 
     fn check_target_local_storage_allow_overwrite(&self) -> bool {
@@ -426,6 +435,108 @@ mod tests {
         );
         let (result, _) = head_object_checker.is_old_object(&source_object).await;
         assert!(result.unwrap(),);
+    }
+
+    // Checks an object with the given ETag against a fake S3 target whose object has the ETag
+    // "0123456789abcdef0123456789abcdef", and returns whether a sync is required. The source
+    // is the same fake S3, so that no request leaves this machine.
+    async fn is_sync_required_with_fake_s3_target(options: &[&str], source_e_tag: &str) -> bool {
+        use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
+
+        let fake_s3 = FakeS3::start_with(|request| {
+            if request.method == "HEAD" {
+                return FakeResponse::xml(200, "")
+                    .with_header("ETag", "\"0123456789abcdef0123456789abcdef\"")
+                    .with_header("Last-Modified", "Wed, 01 Jan 2020 00:00:00 GMT");
+            }
+            FakeResponse::xml(500, "<Error><Code>InternalError</Code></Error>")
+        })
+        .await;
+
+        let mut args = vec![
+            "s3sync",
+            "--source-access-key",
+            "source_access_key",
+            "--source-secret-access-key",
+            "source_secret_access_key",
+            "--source-region",
+            "us-east-1",
+            "--source-endpoint-url",
+            fake_s3.endpoint_url.as_str(),
+            "--source-force-path-style",
+            "--target-access-key",
+            "target_access_key",
+            "--target-secret-access-key",
+            "target_secret_access_key",
+            "--target-region",
+            "us-east-1",
+            "--target-endpoint-url",
+            fake_s3.endpoint_url.as_str(),
+            "--target-force-path-style",
+            "--aws-max-attempts",
+            "1",
+        ];
+        args.extend_from_slice(options);
+        args.extend_from_slice(&["s3://source-bucket", "s3://target-bucket"]);
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let cancellation_token = create_pipeline_cancellation_token();
+        let (stats_sender, _) = async_channel::unbounded();
+
+        let StoragePair { target, source } = create_storage_pair(
+            config.clone(),
+            cancellation_token.clone(),
+            stats_sender,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+
+        let head_object_checker = HeadObjectChecker::new(
+            config.clone(),
+            dyn_clone::clone_box(&*(source)),
+            dyn_clone::clone_box(&*(target)),
+            1,
+            Arc::new(Mutex::new(SyncStatsReport::default())),
+            create_pipeline_cancellation_token(),
+        );
+
+        // The source object is newer than the target object, and has the same size: the fake
+        // S3 answers HeadObject with an empty body, i.e. with a content length of 0.
+        let source_object = S3syncObject::NotVersioning(
+            Object::builder()
+                .key("key")
+                .size(0)
+                .e_tag(source_e_tag)
+                .last_modified(DateTime::from_secs(1_700_000_000))
+                .build(),
+        );
+        let (result, _) = head_object_checker.is_sync_required(&source_object).await;
+        result.unwrap()
+    }
+
+    #[tokio::test]
+    async fn check_etag_compares_e_tags_when_the_target_is_not_listed() {
+        init_dummy_tracing_subscriber();
+
+        const SAME_E_TAG: &str = "\"0123456789abcdef0123456789abcdef\"";
+        const OTHER_E_TAG: &str = "\"ffffffffffffffffffffffffffffffff\"";
+
+        // These options check each object with HeadObject instead of listing the target, so
+        // the modified filter has not compared the ETags.
+        for option in [
+            "--head-each-target",
+            "--sync-latest-tagging",
+            "--sync-latest-object-annotations",
+        ] {
+            let options = [option, "--check-etag"];
+            assert!(
+                !is_sync_required_with_fake_s3_target(&options, SAME_E_TAG).await,
+                "{option}"
+            );
+            assert!(
+                is_sync_required_with_fake_s3_target(&options, OTHER_E_TAG).await,
+                "{option}"
+            );
+        }
     }
 
     #[tokio::test]
