@@ -2,7 +2,8 @@ use std::path::Path;
 
 use crate::storage::checksum::AdditionalChecksum;
 use crate::storage::e_tag_verify::{
-    ReadPartResult, max_part_size, part_read_buffer, read_part, read_part_strictly,
+    ReadPartResult, debug_if_cancelled, max_part_size, part_read_buffer, read_part,
+    read_part_strictly,
 };
 use crate::types::error::S3syncError;
 use crate::types::token::PipelineCancellationToken;
@@ -198,9 +199,8 @@ pub async fn generate_checksum_from_path_with_chunksize(
 
     let mut checksum = AdditionalChecksum::new(checksum_algorithm, full_object_checksum);
 
-    let mut buffer = part_read_buffer(remaining_bytes);
-
     if remaining_bytes < multipart_threshold as u64 {
+        let mut buffer = part_read_buffer(remaining_bytes);
         read_part_strictly(
             &mut file,
             remaining_bytes,
@@ -208,7 +208,14 @@ pub async fn generate_checksum_from_path_with_chunksize(
             &cancellation_token,
             |data| checksum.update(data),
         )
-        .await?;
+        .await
+        .inspect_err(|e| {
+            debug_if_cancelled(
+                e,
+                path,
+                "generate_checksum_from_path_with_chunksize() is cancelled.",
+            )
+        })?;
 
         let final_checksum = Ok(checksum.finalize());
         debug!(
@@ -219,6 +226,8 @@ pub async fn generate_checksum_from_path_with_chunksize(
         return final_checksum;
     }
 
+    // No part is larger than the chunk size.
+    let mut buffer = part_read_buffer(remaining_bytes.min(multipart_chunksize as u64));
     while 0 < remaining_bytes {
         let real_chunksize: usize = if remaining_bytes < multipart_chunksize as u64 {
             remaining_bytes as usize
@@ -233,7 +242,14 @@ pub async fn generate_checksum_from_path_with_chunksize(
             &cancellation_token,
             |data| checksum.update(data),
         )
-        .await?;
+        .await
+        .inspect_err(|e| {
+            debug_if_cancelled(
+                e,
+                path,
+                "generate_checksum_from_path_with_chunksize() is cancelled.",
+            )
+        })?;
         // A full object checksum covers the whole object, so the file must not be split into parts.
         // Hash algorithms (SHA, MD5, XXHASH) ignore the full object flag and would otherwise produce
         // a composite "xxx-N" checksum. In that case, the object was uploaded in a single part.
@@ -252,7 +268,7 @@ pub async fn generate_checksum_from_path_with_chunksize(
     debug!(
         path = path.to_str().unwrap(),
         duration_ms = checksum_generate_start_time.elapsed().as_millis(),
-        "generate_checksum_from_path_for_check() end."
+        "generate_checksum_from_path_with_chunksize() end."
     );
 
     final_checksum

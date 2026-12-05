@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::types::error::S3syncError;
+use crate::types::error::{S3syncError, is_cancelled_error};
 use crate::types::token::PipelineCancellationToken;
 use anyhow::{Result, anyhow};
 use aws_sdk_s3::types::ServerSideEncryption;
@@ -40,7 +40,8 @@ pub(crate) fn max_part_size(object_parts: &[i64]) -> u64 {
 
 /// Reads exactly `part_size` bytes from `file`, and passes them to `consume` piece by piece.
 ///
-/// An empty part is passed to `consume` once, as an empty piece.
+/// An empty part is passed to `consume` once, as an empty piece. A non-empty part cannot be read
+/// through an empty buffer, so it is an `InvalidInput` error.
 pub(crate) async fn read_part<F>(
     file: &mut File,
     part_size: u64,
@@ -51,6 +52,13 @@ pub(crate) async fn read_part<F>(
 where
     F: FnMut(&[u8]),
 {
+    if buffer.is_empty() && 0 < part_size {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the buffer to read a part is empty",
+        ));
+    }
+
     if part_size == 0 {
         // A checksum may record a part only once it has been updated (e.g. CRC32C), so an empty
         // part of a multipart object would otherwise be left out of the composite checksum.
@@ -99,6 +107,13 @@ where
             Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into())
         }
         ReadPartResult::Cancelled => Err(anyhow!(S3syncError::Cancelled)),
+    }
+}
+
+/// Writes `message` to the debug log if hashing `path` failed because it was cancelled.
+pub(crate) fn debug_if_cancelled(error: &anyhow::Error, path: &Path, message: &str) {
+    if is_cancelled_error(error) {
+        debug!(path = path.to_str(), "{message}");
     }
 }
 
@@ -177,9 +192,8 @@ pub async fn generate_e_tag_hash_from_path(
 
     let mut remaining_bytes = file.metadata().await?.len();
 
-    let mut buffer = part_read_buffer(remaining_bytes);
-
     if remaining_bytes < multipart_threshold as u64 {
+        let mut buffer = part_read_buffer(remaining_bytes);
         let mut md5_context = md5::Context::new();
         read_part_strictly(
             &mut file,
@@ -188,7 +202,10 @@ pub async fn generate_e_tag_hash_from_path(
             &cancellation_token,
             |data| md5_context.consume(data),
         )
-        .await?;
+        .await
+        .inspect_err(|e| {
+            debug_if_cancelled(e, path, "generate_e_tag_hash_from_path() cancelled")
+        })?;
 
         let final_etag = Ok(generate_e_tag_hash(md5_context.finalize().as_slice(), 0));
         debug!(
@@ -201,6 +218,8 @@ pub async fn generate_e_tag_hash_from_path(
 
     let mut parts_count = 0;
     let mut concatnated_md5_hash = Vec::new();
+    // No part is larger than the chunk size.
+    let mut buffer = part_read_buffer(remaining_bytes.min(multipart_chunksize as u64));
     while 0 < remaining_bytes {
         let real_chunksize: usize = if remaining_bytes < multipart_chunksize as u64 {
             remaining_bytes as usize
@@ -216,7 +235,10 @@ pub async fn generate_e_tag_hash_from_path(
             &cancellation_token,
             |data| md5_context.consume(data),
         )
-        .await?;
+        .await
+        .inspect_err(|e| {
+            debug_if_cancelled(e, path, "generate_e_tag_hash_from_path() cancelled")
+        })?;
 
         concatnated_md5_hash.extend_from_slice(md5_context.finalize().as_slice());
         remaining_bytes -= real_chunksize as u64;
@@ -478,6 +500,37 @@ mod tests {
         // An empty part is still a part: a checksum must hash it, even though it has no data.
         let mut pieces: Vec<Vec<u8>> = Vec::new();
         let result = read_part(&mut file, 0, &mut buffer, &cancellation_token, |data| {
+            pieces.push(data.to_vec())
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, ReadPartResult::Completed);
+        assert_eq!(pieces, vec![Vec::<u8>::new()]);
+    }
+
+    #[tokio::test]
+    async fn read_part_fails_with_an_empty_buffer() {
+        init_dummy_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("data");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let mut file = File::open(&path).await.unwrap();
+        let cancellation_token = create_pipeline_cancellation_token();
+
+        // Nothing could be read through an empty buffer, so the part would never end.
+        let mut consumed = Vec::new();
+        let error = read_part(&mut file, 10, &mut [], &cancellation_token, |data| {
+            consumed.extend_from_slice(data)
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(consumed.is_empty());
+
+        // An empty part needs no buffer.
+        let mut pieces: Vec<Vec<u8>> = Vec::new();
+        let result = read_part(&mut file, 0, &mut [], &cancellation_token, |data| {
             pieces.push(data.to_vec())
         })
         .await
