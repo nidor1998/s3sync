@@ -1976,13 +1976,21 @@ mod tests {
         let args = vec![
             "s3sync",
             "--allow-both-local-storage",
-            check_option,
+            "--check-additional-checksum",
             "CRC64NVME",
             "--report-sync-status",
             "./test_data/source/dir1/",
             "./test_data/target/dir1/",
         ];
         let mut config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        // --report-sync-status is rejected with --check-mtime-and-additional-checksum, so the
+        // mtime mode of the detector is set up directly.
+        if check_option == "--check-mtime-and-additional-checksum" {
+            config.filter_config.check_mtime_and_additional_checksum =
+                config.filter_config.check_checksum_algorithm.take();
+        } else {
+            assert_eq!(check_option, "--check-additional-checksum");
+        }
         config.additional_checksum_algorithm = Some(ChecksumAlgorithm::Crc64Nvme);
         let callback = RecordingEventCallback::default();
         let events = callback.events.clone();

@@ -208,6 +208,7 @@ const POINT_IN_TIME_NOT_SUPPORTED_WITH_EXPRESS_ONEZONE: &str =
     "--point-in-time is not supported with express onezone storage class\n";
 const POINT_IN_TIME_VALUE_INVALID: &str = "--point-in-time value is later than current time\n";
 const POINT_IN_TIME_SPECIFIED_WITH_SYNC_LATEST_OPTION: &str = "--point-in-time cannot be used with --sync-latest-tagging or --sync-latest-object-annotations\n";
+const REPORT_SYNC_STATUS_SPECIFIED_WITH_UNSUPPORTED_CHECK: &str = "--report-sync-status cannot be used with --check-size or --check-mtime-and-additional-checksum\n";
 const SOURCE_LOCAL_STORAGE_SPECIFIED_WITH_REPORT_METADATA_SYNC_STATUS: &str =
     "with --report-metadata-sync-status, source storage must be s3://\n";
 const TARGET_LOCAL_STORAGE_SPECIFIED_WITH_REPORT_METADATA_SYNC_STATUS: &str =
@@ -1073,6 +1074,7 @@ impl CLIArgs {
         self.check_server_no_sync_system_metadata_conflict()?;
         self.check_server_no_sync_user_defined_metadata_conflict()?;
         self.check_point_in_time_conflict()?;
+        self.check_report_sync_status_conflict()?;
         self.check_report_metadata_sync_status_conflict()?;
         self.check_report_tagging_sync_status_conflict()?;
         self.check_report_annotations_sync_status_conflict()?;
@@ -1622,6 +1624,23 @@ impl CLIArgs {
         // clap treats a value from an environment variable as present even when it is false.
         if self.sync_latest_tagging || self.sync_latest_object_annotations {
             return Err(POINT_IN_TIME_SPECIFIED_WITH_SYNC_LATEST_OPTION.to_string());
+        }
+
+        Ok(())
+    }
+
+    fn check_report_sync_status_conflict(&self) -> Result<(), String> {
+        if !self.report_sync_status {
+            return Ok(());
+        }
+
+        // The report compares the ETag, or the additional checksum of
+        // --check-additional-checksum, of every object. A size check reports nothing, and a
+        // check that starts from the modification time is not what the report compares. They
+        // are checked by value, not with clap's conflicts_with_all, because clap treats a value
+        // from an environment variable as present even when it is false.
+        if self.check_size || self.check_mtime_and_additional_checksum.is_some() {
+            return Err(REPORT_SYNC_STATUS_SPECIFIED_WITH_UNSUPPORTED_CHECK.to_string());
         }
 
         Ok(())
