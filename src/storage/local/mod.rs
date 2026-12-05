@@ -114,6 +114,8 @@ struct LocalStorage {
     has_warning: Arc<AtomicBool>,
     listing_worker_semaphore: Arc<Semaphore>,
     object_to_list: Option<String>,
+    // See StorageTrait::unlisted_keys(). Shared by the clones of the storage.
+    unlisted_keys: Arc<Mutex<Vec<String>>>,
 }
 
 impl LocalStorage {
@@ -145,9 +147,58 @@ impl LocalStorage {
             has_warning,
             listing_worker_semaphore: Arc::new(Semaphore::new(max_parallel_listings)),
             object_to_list,
+            unlisted_keys: Arc::new(Mutex::new(Vec::new())),
         };
 
         Box::new(storage)
+    }
+
+    /// Leaves a path that the source listing with --delete (`sync_with_delete`) did not find to
+    /// the delete stage, and returns whether it did. The path is a file or directory removed
+    /// while listing, or a symlink whose target is not found.
+    ///
+    /// With --filter-exclude-regex, the objects under the path may all be kept from being
+    /// deleted, but that cannot be decided from the path, e.g. "^cache/(?!keep)" matches
+    /// "cache/" but not "cache/keep.dat". So the path's key is recorded instead of failing the
+    /// listing, and the delete stage fails before deleting anything if it would delete an object
+    /// at or under it (see `StorageTrait::unlisted_keys()`). Without --filter-exclude-regex, or
+    /// with --delete-excluded, every object under the path would be deleted, so the listing
+    /// fails at once.
+    fn leave_not_found_path_to_delete_stage(&self, path: &Path, sync_with_delete: bool) -> bool {
+        if !sync_with_delete
+            || self.config.filter_config.exclude_regex.is_none()
+            || self.config.delete_excluded
+        {
+            return false;
+        }
+
+        let Some(key) = self.key_of_listed_path(path) else {
+            return false;
+        };
+
+        let lossy_path = path.to_string_lossy();
+        debug!(
+            path = lossy_path.as_ref(),
+            key = key,
+            "path not found while listing. objects under it are checked before deleting."
+        );
+
+        self.unlisted_keys.lock().unwrap().push(key);
+        true
+    }
+
+    /// The key of a listed path, or an empty key for the listed root, which every key is under.
+    /// None if the path is not valid UTF-8.
+    fn key_of_listed_path(&self, path: &Path) -> Option<String> {
+        if path == self.path.as_path() {
+            return Some(String::new());
+        }
+
+        let mut key = remove_local_path_prefix(path.to_str()?, self.path.to_str()?);
+        if cfg!(windows) {
+            key = convert_windows_directory_char_to_slash(&key);
+        }
+        Some(key)
     }
 
     /// `sync_with_delete` is true only when this listing decides what --delete deletes (the
@@ -169,10 +220,16 @@ impl LocalStorage {
 
             // The file has been removed after it was listed. That is not a listing failure,
             // except in the source listing with --delete: the file may have been moved to a
-            // directory that has already been listed, so the listing is incomplete.
+            // directory that has already been listed, so the listing is incomplete. With
+            // --filter-exclude-regex, it is left to the delete stage instead.
             if is_not_found_error(&e) && !sync_with_delete {
                 debug!(path = path, "skip vanished file.");
 
+                return Ok(false);
+            }
+            if is_not_found_error(&e)
+                && self.leave_not_found_path_to_delete_stage(entry.path(), sync_with_delete)
+            {
                 return Ok(false);
             }
 
@@ -265,7 +322,8 @@ impl LocalStorage {
     /// with the same policy as `check_dir_entry()`. A removed file is not a listing failure,
     /// except in the source listing with --delete (`sync_with_delete`), where it is a fatal
     /// read failure: it may have been moved to a directory that has already been listed, so its
-    /// object must not be deleted from the target.
+    /// object must not be deleted from the target. With --filter-exclude-regex, it is left to the
+    /// delete stage instead (see `leave_not_found_path_to_delete_stage()`).
     async fn build_listed_object(
         &self,
         entry: &DirEntry,
@@ -288,6 +346,11 @@ impl LocalStorage {
         if is_not_found_error(&e) && !sync_with_delete {
             debug!(path = path, "skip vanished file.");
 
+            return Ok(None);
+        }
+        if is_not_found_error(&e)
+            && self.leave_not_found_path_to_delete_stage(entry.path(), sync_with_delete)
+        {
             return Ok(None);
         }
 
@@ -1226,6 +1289,13 @@ impl LocalStorage {
                     if is_skipped_not_found_walkdir_error(&e, sync_with_delete) {
                         continue;
                     }
+                    if is_not_found_walkdir_error(&e)
+                        && e.path().is_some_and(|path| {
+                            self.leave_not_found_path_to_delete_stage(path, sync_with_delete)
+                        })
+                    {
+                        continue;
+                    }
                     let dangling_symlink = is_dangling_symlink_walkdir_error(&e);
 
                     let path = e
@@ -1484,6 +1554,13 @@ impl StorageTrait for LocalStorage {
         for entry in WalkDir::new(&walk_path).follow_links(self.config.follow_symlinks) {
             if let Err(e) = entry {
                 if is_skipped_not_found_walkdir_error(&e, sync_with_delete) {
+                    continue;
+                }
+                if is_not_found_walkdir_error(&e)
+                    && e.path().is_some_and(|path| {
+                        self.leave_not_found_path_to_delete_stage(path, sync_with_delete)
+                    })
+                {
                     continue;
                 }
                 let dangling_symlink = is_dangling_symlink_walkdir_error(&e);
@@ -2097,6 +2174,10 @@ impl StorageTrait for LocalStorage {
     fn set_warning(&self) {
         self.has_warning.store(true, Ordering::SeqCst);
     }
+
+    fn unlisted_keys(&self) -> Vec<String> {
+        self.unlisted_keys.lock().unwrap().clone()
+    }
 }
 
 async fn simulate_not_found_test_case() {
@@ -2125,12 +2206,16 @@ async fn simulate_not_found_test_case() {
 /// with --delete (`sync_with_delete`), where the objects under the path are deleted from the
 /// target. A removed entry's files may still exist elsewhere, e.g. in a renamed directory, and
 /// a dangling symlink may point to a disk that is not mounted, so the error is reported and
-/// fails the listing instead (`is_fatal_walkdir_error()`).
+/// fails the listing instead (`is_fatal_walkdir_error()`), unless the path is left to the
+/// delete stage (`LocalStorage::leave_not_found_path_to_delete_stage()`).
 fn is_skipped_not_found_walkdir_error(error: &walkdir::Error, sync_with_delete: bool) -> bool {
-    !sync_with_delete
-        && error
-            .io_error()
-            .is_some_and(|io_error| io_error.kind() == io::ErrorKind::NotFound)
+    !sync_with_delete && is_not_found_walkdir_error(error)
+}
+
+fn is_not_found_walkdir_error(error: &walkdir::Error) -> bool {
+    error
+        .io_error()
+        .is_some_and(|io_error| io_error.kind() == io::ErrorKind::NotFound)
 }
 
 /// Whether a WalkDir error is a NotFound error on a symlink whose target still does not exist,
@@ -2141,10 +2226,7 @@ fn is_skipped_not_found_walkdir_error(error: &walkdir::Error, sync_with_delete: 
 /// not dangling, and gets the generic warning. So does a file or directory recreated after
 /// WalkDir failed on it.
 fn is_dangling_symlink_walkdir_error(error: &walkdir::Error) -> bool {
-    let not_found = error
-        .io_error()
-        .is_some_and(|io_error| io_error.kind() == io::ErrorKind::NotFound);
-    if !not_found {
+    if !is_not_found_walkdir_error(error) {
         return false;
     }
 
@@ -4588,6 +4670,7 @@ mod tests {
                 config.max_parallel_listings as usize,
             )),
             object_to_list: None,
+            unlisted_keys: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -5026,7 +5109,15 @@ mod tests {
         target_path: &str,
         max_parallel_listings: &str,
     ) -> Config {
-        let args = vec![
+        build_listing_test_config_with_args(target_path, max_parallel_listings, &[])
+    }
+
+    fn build_listing_test_config_with_args(
+        target_path: &str,
+        max_parallel_listings: &str,
+        extra_args: &[&str],
+    ) -> Config {
+        let mut args = vec![
             "s3sync",
             "--source-access-key",
             "dummy_access_key",
@@ -5034,9 +5125,9 @@ mod tests {
             "dummy_secret_access_key",
             "--max-parallel-listings",
             max_parallel_listings,
-            "s3://dummy-bucket",
-            target_path,
         ];
+        args.extend_from_slice(extra_args);
+        args.extend_from_slice(&["s3://dummy-bucket", target_path]);
         Config::try_from(parse_from_args(args).unwrap()).unwrap()
     }
 
@@ -5517,6 +5608,187 @@ mod tests {
         std::os::unix::fs::symlink("release2", &link).unwrap();
         assert!(!is_dangling_symlink_walkdir_error(&error));
         assert!(is_fatal_walkdir_error(&error, false, true));
+    }
+
+    #[tokio::test]
+    async fn list_storage_vanished_directory_with_exclude_regex_is_checked_at_delete() {
+        init_dummy_tracing_subscriber();
+
+        // The directory is removed (or renamed) after the storage has been created.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let vanished_dir = temp_dir.path().join("vanished");
+        let target_path = format!("{}/", vanished_dir.to_str().unwrap());
+
+        for max_parallel_listings in ["1", "16"] {
+            // With --filter-exclude-regex, the listing records the path for the delete stage,
+            // which fails only if it would delete an object under it.
+            let config = build_listing_test_config_with_args(
+                &target_path,
+                max_parallel_listings,
+                &["--filter-exclude-regex", "^cache/"],
+            );
+            let cancellation_token = create_pipeline_cancellation_token();
+            let has_warning = Arc::new(AtomicBool::new(false));
+            let storage = build_local_storage_struct(
+                &config,
+                cancellation_token.clone(),
+                has_warning.clone(),
+            );
+            let (sender, receiver) = async_channel::bounded::<S3syncObject>(1000);
+            let result = storage.list_objects(&sender, 1000, false, true).await;
+            assert!(result.is_ok(), "{result:?}");
+            assert!(!cancellation_token.is_cancelled());
+            assert!(!has_warning.load(Ordering::SeqCst));
+            assert_eq!(receiver.len(), 0);
+            // The root has vanished, so every key is under it.
+            assert_eq!(storage.unlisted_keys(), vec![String::new()]);
+
+            // With --delete-excluded, the exclude regex never prevents a deletion, so the
+            // listing fails as without it.
+            let config = build_listing_test_config_with_args(
+                &target_path,
+                max_parallel_listings,
+                &[
+                    "--filter-exclude-regex",
+                    "^cache/",
+                    "--delete",
+                    "--delete-excluded",
+                ],
+            );
+            let cancellation_token = create_pipeline_cancellation_token();
+            let has_warning = Arc::new(AtomicBool::new(false));
+            let storage = build_local_storage_struct(
+                &config,
+                cancellation_token.clone(),
+                has_warning.clone(),
+            );
+            let (sender, _receiver) = async_channel::bounded::<S3syncObject>(1000);
+            let result = storage.list_objects(&sender, 1000, false, true).await;
+            assert!(result.is_err());
+            assert!(cancellation_token.is_cancelled());
+            assert!(has_warning.load(Ordering::SeqCst));
+            assert!(storage.unlisted_keys().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn list_storage_dangling_symlink_with_exclude_regex_is_checked_at_delete() {
+        init_dummy_tracing_subscriber();
+
+        use std::fs;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        fs::write(temp_dir.path().join("file.dat"), b"data").unwrap();
+        fs::create_dir(temp_dir.path().join("dir")).unwrap();
+        std::os::unix::fs::symlink("missing", temp_dir.path().join("dir").join("cache")).unwrap();
+
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+
+        for max_parallel_listings in ["1", "16"] {
+            let config = build_listing_test_config_with_args(
+                &target_path,
+                max_parallel_listings,
+                &["--filter-exclude-regex", "^dir/cache/"],
+            );
+            assert!(config.follow_symlinks);
+
+            let cancellation_token = create_pipeline_cancellation_token();
+            let has_warning = Arc::new(AtomicBool::new(false));
+            let storage = build_local_storage_struct(
+                &config,
+                cancellation_token.clone(),
+                has_warning.clone(),
+            );
+            let (sender, receiver) = async_channel::bounded::<S3syncObject>(1000);
+            let result = storage.list_objects(&sender, 1000, false, true).await;
+            assert!(result.is_ok(), "{result:?}");
+            assert!(!cancellation_token.is_cancelled());
+            assert!(!has_warning.load(Ordering::SeqCst));
+            assert_eq!(receiver.len(), 1);
+            assert_eq!(storage.unlisted_keys(), vec!["dir/cache".to_string()]);
+        }
+    }
+
+    #[tokio::test]
+    async fn check_dir_entry_vanished_file_with_exclude_regex_is_checked_at_delete() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        use std::fs;
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let sub_dir = temp_dir.path().join("sub");
+        fs::create_dir(&sub_dir).unwrap();
+        let file_path = sub_dir.join("file.dat");
+        fs::write(&file_path, b"data").unwrap();
+
+        let entry = WalkDir::new(&file_path)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+        let config = build_listing_test_config_with_args(
+            &target_path,
+            "1",
+            &["--filter-exclude-regex", "^sub/"],
+        );
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let cancellation_token = create_pipeline_cancellation_token();
+        let storage =
+            build_local_storage_struct(&config, cancellation_token.clone(), has_warning.clone());
+
+        // The file is removed after it was listed.
+        fs::remove_file(&file_path).unwrap();
+
+        let result = storage.check_dir_entry(&entry, false, true).await;
+
+        assert!(!result.unwrap());
+        assert!(!has_warning.load(Ordering::SeqCst));
+        assert!(!cancellation_token.is_cancelled());
+        assert_eq!(storage.unlisted_keys(), vec!["sub/file.dat".to_string()]);
+    }
+
+    // Without --check-etag, a vanished file is noticed when its metadata is read.
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn build_listed_object_vanished_file_with_exclude_regex_is_checked_at_delete() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("file.dat");
+        std::fs::write(&file_path, b"data").unwrap();
+
+        let entry = WalkDir::new(&file_path)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap();
+
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+        let config = build_listing_test_config_with_args(
+            &target_path,
+            "1",
+            &["--filter-exclude-regex", r"\.dat$"],
+        );
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let cancellation_token = create_pipeline_cancellation_token();
+        let storage =
+            build_local_storage_struct(&config, cancellation_token.clone(), has_warning.clone());
+
+        std::fs::remove_file(&file_path).unwrap();
+
+        let result = storage
+            .build_listed_object(&entry, "file.dat", false, true)
+            .await;
+
+        assert!(result.unwrap().is_none());
+        assert!(!has_warning.load(Ordering::SeqCst));
+        assert!(!cancellation_token.is_cancelled());
+        assert_eq!(storage.unlisted_keys(), vec!["file.dat".to_string()]);
     }
 
     #[tokio::test]
