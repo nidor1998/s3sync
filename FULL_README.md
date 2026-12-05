@@ -1694,6 +1694,7 @@ Dangerous:
                              It allows the Lua script to load unsafe standard libraries or C modules. [env: ALLOW_LUA_UNSAFE_VM=]
       --delete               Delete objects that exist in the target but not in the source.
                              Exclude filters other than --filter-exclude-regex will not prevent an object from being deleted.
+                             With a local source, the sync fails if a directory vanishes or a symlink target is not found while listing.
                              [Warning] Since this can cause data loss, test first with the --dry-run option.
                                [env: DELETE=]
 $
