@@ -1502,6 +1502,28 @@ mod tests {
         assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
     }
 
+    // Without the last modified time of the target, the source cannot be shown to be newer, so
+    // the object without a checksum is filtered.
+    #[tokio::test]
+    async fn are_different_checksums_mtime_mode_checksum_missing_without_target_last_modified() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning) =
+            create_both_local_diff_detector("--check-mtime-and-additional-checksum").await;
+        let head_object_output = head_object::builders::HeadObjectOutputBuilder::default()
+            .set_content_length(Some(6))
+            .e_tag("e_tag")
+            .build();
+
+        assert!(
+            !diff_detector
+                .are_different_checksums("6byte.dat", None, &head_object_output)
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
     #[tokio::test]
     async fn are_different_checksums_checksum_missing_without_mtime_mode() {
         init_dummy_tracing_subscriber();

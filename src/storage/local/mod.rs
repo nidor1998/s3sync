@@ -6821,6 +6821,114 @@ mod tests {
         }
     }
 
+    // The connection to the source is closed in the middle of the body of the second part. The
+    // part is downloaded again by a force retry.
+    #[tokio::test]
+    async fn put_object_multipart_truncated_part_body_is_force_retryable() {
+        use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
+
+        init_dummy_tracing_subscriber();
+
+        const CHUNK_SIZE: usize = 5 * 1024 * 1024;
+        const SOURCE_SIZE: usize = 2 * CHUNK_SIZE;
+        const SOURCE_E_TAG: &str = "\"0123456789abcdef0123456789abcdef-2\"";
+
+        let fake_s3 = FakeS3::start_with(|request| {
+            let (start, end) =
+                storage::parse_range_header_string(request.header("range").unwrap()).unwrap();
+            let part_size = (end - start + 1) as usize;
+            FakeResponse {
+                status: 206,
+                headers: vec![
+                    (
+                        "Content-Range".to_string(),
+                        format!("bytes {start}-{end}/{SOURCE_SIZE}"),
+                    ),
+                    ("ETag".to_string(), SOURCE_E_TAG.to_string()),
+                    ("Content-Length".to_string(), part_size.to_string()),
+                ],
+                body: vec![b'a'; part_size / 2],
+            }
+        })
+        .await;
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_path = format!("{}/", target_dir.path().to_str().unwrap());
+        let args = vec![
+            "s3sync",
+            "--source-access-key",
+            "source_access_key",
+            "--source-secret-access-key",
+            "source_secret_access_key",
+            "--source-region",
+            "us-east-1",
+            "--source-endpoint-url",
+            fake_s3.endpoint_url.as_str(),
+            "--source-force-path-style",
+            "--aws-max-attempts",
+            "1",
+            "--multipart-threshold",
+            "5MiB",
+            "--multipart-chunksize",
+            "5MiB",
+            "s3://source-bucket",
+            target_path.as_str(),
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+
+        let storage = create_boxed_storage(
+            &config,
+            config.target.clone(),
+            create_pipeline_cancellation_token(),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        let (stats_sender, _) = async_channel::unbounded();
+        let source_storage = crate::storage::s3::S3StorageFactory::create(
+            config.clone(),
+            config.source.clone(),
+            create_pipeline_cancellation_token(),
+            stats_sender,
+            config.source_client_config.clone(),
+            None,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+
+        let e = storage
+            .put_object(
+                "large.dat",
+                source_storage,
+                SOURCE_SIZE as u64,
+                None,
+                GetObjectOutputBuilder::default()
+                    .e_tag(SOURCE_E_TAG)
+                    .last_modified(DateTime::from_secs(1))
+                    .content_length(CHUNK_SIZE as i64)
+                    .set_content_range(Some(format!("bytes 0-{}/{}", CHUNK_SIZE - 1, SOURCE_SIZE)))
+                    .body(ByteStream::from(vec![b'a'; CHUNK_SIZE]))
+                    .build(),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .err()
+            .unwrap();
+
+        assert_eq!(
+            *e.downcast_ref::<S3syncError>().unwrap(),
+            S3syncError::DownloadForceRetryableError
+        );
+        assert!(!target_dir.path().join("large.dat").exists());
+        assert_eq!(fake_s3.requests().len(), 1);
+    }
+
     #[tokio::test]
     async fn put_object_multipart_part_content_range_total_mismatch_is_source_object_modified() {
         init_dummy_tracing_subscriber();

@@ -245,9 +245,9 @@ mod tests {
     use super::*;
     use crate::callback::filter_manager::FilterManager;
     use crate::config::FilterConfig;
-    use crate::types::{ObjectEntry, S3syncObject};
+    use crate::types::{ObjectEntry, PackedObjectVersions, S3syncObject};
     use aws_sdk_s3::primitives::DateTime;
-    use aws_sdk_s3::types::Object;
+    use aws_sdk_s3::types::{DeleteMarkerEntry, Object, ObjectVersion};
     use tracing_subscriber::EnvFilter;
 
     #[tokio::test]
@@ -888,5 +888,127 @@ mod tests {
             &config,
             &ObjectKeyMap::new(Mutex::new(key_map))
         ));
+    }
+
+    fn build_filter_config() -> FilterConfig {
+        FilterConfig {
+            before_time: None,
+            after_time: None,
+            remove_modified_filter: false,
+            check_size: false,
+            check_etag: false,
+            check_mtime_and_etag: false,
+            check_checksum_algorithm: None,
+            check_mtime_and_additional_checksum: None,
+            include_regex: None,
+            exclude_regex: None,
+            include_content_type_regex: None,
+            exclude_content_type_regex: None,
+            include_metadata_regex: None,
+            exclude_metadata_regex: None,
+            include_tag_regex: None,
+            exclude_tag_regex: None,
+            larger_size: None,
+            smaller_size: None,
+            filter_manager: FilterManager::new(),
+        }
+    }
+
+    // A local target lists the file of the key "/dir//file" as "dir/file".
+    const UNLISTED_KEY: &str = "/dir//file";
+    const LISTED_KEY: &str = "dir/file";
+
+    fn has_listed_key(object: &S3syncObject, _: &FilterConfig, _: &ObjectKeyMap) -> bool {
+        object.key() == LISTED_KEY
+    }
+
+    #[test]
+    fn key_of_every_object_kind_is_normalized_for_local_target() {
+        init_dummy_tracing_subscriber();
+
+        let objects = [
+            S3syncObject::NotVersioning(Object::builder().key(UNLISTED_KEY).build()),
+            S3syncObject::Versioning(ObjectVersion::builder().key(UNLISTED_KEY).build()),
+            S3syncObject::DeleteMarker(DeleteMarkerEntry::builder().key(UNLISTED_KEY).build()),
+            S3syncObject::PackedVersions(PackedObjectVersions {
+                key: UNLISTED_KEY.to_string(),
+                packed_object_versions: vec![],
+            }),
+        ];
+        let config = build_filter_config();
+        let target_key_map = ObjectKeyMap::new(Mutex::new(HashMap::new()));
+
+        for object in &objects {
+            assert!(is_modified_with_key_map_key(
+                has_listed_key,
+                true,
+                object,
+                &config,
+                &target_key_map
+            ));
+            // The source object keeps its own key.
+            assert_eq!(object.key(), UNLISTED_KEY);
+
+            // A target that is not local lists the key as it is.
+            assert!(!is_modified_with_key_map_key(
+                has_listed_key,
+                false,
+                object,
+                &config,
+                &target_key_map
+            ));
+        }
+    }
+
+    #[test]
+    fn versioned_object_and_delete_marker_are_found_in_local_target_by_listed_key() {
+        init_dummy_tracing_subscriber();
+
+        let mut key_map = HashMap::new();
+        key_map.insert(
+            ObjectKey::KeyString(LISTED_KEY.to_string()),
+            ObjectEntry {
+                last_modified: DateTime::from_secs(99),
+                content_length: 1,
+                e_tag: None,
+            },
+        );
+        let target_key_map = ObjectKeyMap::new(Mutex::new(key_map));
+        let config = build_filter_config();
+
+        let objects = [
+            S3syncObject::Versioning(
+                ObjectVersion::builder()
+                    .key(UNLISTED_KEY)
+                    .size(1)
+                    .last_modified(DateTime::from_secs(99))
+                    .build(),
+            ),
+            S3syncObject::DeleteMarker(
+                DeleteMarkerEntry::builder()
+                    .key(UNLISTED_KEY)
+                    .last_modified(DateTime::from_secs(99))
+                    .build(),
+            ),
+        ];
+
+        for object in &objects {
+            // The target file is as new as the source object, so it is not modified.
+            assert!(!is_modified_with_key_map_key(
+                is_modified_from_timestamp,
+                true,
+                object,
+                &config,
+                &target_key_map
+            ));
+            // Without the normalization, the target file is not found.
+            assert!(is_modified_with_key_map_key(
+                is_modified_from_timestamp,
+                false,
+                object,
+                &config,
+                &target_key_map
+            ));
+        }
     }
 }

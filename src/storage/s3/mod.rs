@@ -2600,6 +2600,103 @@ mod tests {
         assert!(cancellation_token.is_cancelled());
     }
 
+    // Answers ListObjectsV2 of the root with the object "a.dat" and the sub-prefix "dir/", and
+    // that of the sub-prefix with `sub_prefix_status`.
+    fn respond_to_parallel_listing(
+        request: &fake_s3::RecordedRequest,
+        sub_prefix_status: u16,
+    ) -> fake_s3::FakeResponse {
+        if request.target.contains("prefix=dir") {
+            if sub_prefix_status != 200 {
+                return fake_s3::FakeResponse::xml(
+                    sub_prefix_status,
+                    "<Error><Code>InternalError</Code></Error>",
+                );
+            }
+            return fake_s3::FakeResponse::xml(
+                200,
+                "<ListBucketResult><Name>dummy-bucket</Name><Prefix>dir/</Prefix>\
+                 <IsTruncated>false</IsTruncated></ListBucketResult>",
+            );
+        }
+        fake_s3::FakeResponse::xml(
+            200,
+            "<ListBucketResult><Name>dummy-bucket</Name><Prefix></Prefix>\
+             <IsTruncated>false</IsTruncated>\
+             <Contents><Key>a.dat</Key><LastModified>2025-01-01T00:00:00.000Z</LastModified>\
+             <ETag>&quot;0123456789abcdef0123456789abcdef&quot;</ETag><Size>1</Size></Contents>\
+             <CommonPrefixes><Prefix>dir/</Prefix></CommonPrefixes></ListBucketResult>",
+        )
+    }
+
+    #[tokio::test]
+    async fn list_objects_with_parallel_sub_prefix_error_cancels_pipeline() {
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 =
+            fake_s3::FakeS3::start_with(|request| respond_to_parallel_listing(request, 500)).await;
+        let cancellation_token = create_pipeline_cancellation_token();
+        let storage = create_source_storage_with_endpoint(
+            &fake_s3.endpoint_url,
+            "16",
+            cancellation_token.clone(),
+        )
+        .await;
+        let (sender, receiver) = async_channel::bounded::<S3syncObject>(1000);
+
+        let error = storage
+            .list_objects(&sender, 1000, false, true)
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("Failed to list objects in sub-prefix."),
+            "{error:#}"
+        );
+        assert!(cancellation_token.is_cancelled());
+        // The object of the root was listed before the sub-prefix failed.
+        assert_eq!(receiver.recv().await.unwrap().key(), "a.dat");
+        assert!(
+            fake_s3
+                .requests()
+                .iter()
+                .any(|request| request.target.contains("prefix=dir"))
+        );
+    }
+
+    // A closed receiver means that the pipeline no longer needs the listing, so it is not an
+    // error and does not cancel the pipeline.
+    #[tokio::test]
+    async fn list_objects_with_parallel_to_closed_receiver_is_not_an_error() {
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 =
+            fake_s3::FakeS3::start_with(|request| respond_to_parallel_listing(request, 200)).await;
+        let cancellation_token = create_pipeline_cancellation_token();
+        let storage = create_source_storage_with_endpoint(
+            &fake_s3.endpoint_url,
+            "16",
+            cancellation_token.clone(),
+        )
+        .await;
+        let (sender, receiver) = async_channel::bounded::<S3syncObject>(1000);
+        drop(receiver);
+
+        storage
+            .list_objects(&sender, 1000, false, true)
+            .await
+            .unwrap();
+
+        assert!(!cancellation_token.is_cancelled());
+        // The listing stopped at the first object, before the sub-prefix.
+        assert!(
+            !fake_s3
+                .requests()
+                .iter()
+                .any(|request| request.target.contains("prefix=dir"))
+        );
+    }
+
     #[tokio::test]
     async fn list_object_versions_error_cancels_pipeline() {
         init_dummy_tracing_subscriber();

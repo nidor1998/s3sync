@@ -2152,6 +2152,151 @@ mod tests {
         assert!(has_sync_warning(&stats_receiver));
     }
 
+    const SOURCE_NEWER_KMS_MESSAGE: &str = "ETag cannot be compared. Only ServerSideEncryption::Aes256 is supported. The source is newer, so the object will be synced.";
+
+    // A fake S3 source whose objects are encrypted with SSE-KMS.
+    async fn start_kms_source_fake_s3() -> crate::storage::s3::fake_s3::FakeS3 {
+        use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
+
+        FakeS3::start_with(|request| {
+            if request.method == "HEAD" {
+                return FakeResponse::xml(200, "")
+                    .with_header("ETag", "\"source_kms_e_tag\"")
+                    .with_header("Last-Modified", "Wed, 01 Jan 2020 00:00:00 GMT")
+                    .with_header("x-amz-server-side-encryption", "aws:kms");
+            }
+            FakeResponse::xml(500, "<Error><Code>InternalError</Code></Error>")
+        })
+        .await
+    }
+
+    fn fake_s3_source_args<'a>(
+        fake_s3: &'a crate::storage::s3::fake_s3::FakeS3,
+        target: &'a str,
+    ) -> Vec<&'a str> {
+        vec![
+            "s3sync",
+            "--check-mtime-and-etag",
+            "--aws-max-attempts",
+            "1",
+            "--source-access-key",
+            "source_access_key",
+            "--source-secret-access-key",
+            "source_secret_access_key",
+            "--source-region",
+            "us-east-1",
+            "--source-endpoint-url",
+            fake_s3.endpoint_url.as_str(),
+            "--source-force-path-style",
+            "s3://dummy-source-bucket/dir1/",
+            target,
+        ]
+    }
+
+    fn assert_source_newer_kms_reported(diff_detector: &ETagDiffDetector, events: &RecordedEvents) {
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|(event_type, message)| {
+            *event_type == EventType::SYNC_WARNING
+                && message.as_deref() == Some(SOURCE_NEWER_KMS_MESSAGE)
+        }));
+
+        let report = diff_detector.sync_stats_report.lock().unwrap();
+        assert_eq!(report.etag_unknown, 1);
+        assert_eq!(report.etag_mismatch, 0);
+        assert_eq!(report.etag_matches, 0);
+    }
+
+    // The target is not encrypted with SSE-KMS but the source is, so the different ETags cannot
+    // be compared. The source is newer, so the object is synced.
+    #[tokio::test]
+    async fn check_both_s3_source_not_aes256_mtime_mode_source_newer() {
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = start_kms_source_fake_s3().await;
+        let (mut diff_detector, has_warning, stats_receiver) = create_diff_detector(
+            fake_s3_source_args(&fake_s3, "s3://dummy-target-bucket/dir1/"),
+        )
+        .await;
+        let events = record_events_and_report(&mut diff_detector);
+
+        let head_target_object_output = head_object::builders::HeadObjectOutputBuilder::default()
+            .set_content_length(Some(6))
+            .last_modified(DateTime::from_secs(1))
+            .e_tag("e_tag")
+            .build();
+        assert!(
+            diff_detector
+                .is_different(&build_source_object(2), &head_target_object_output)
+                .await
+                .unwrap()
+        );
+
+        assert!(has_warning.load(Ordering::SeqCst));
+        assert!(has_sync_warning(&stats_receiver));
+        assert_source_newer_kms_reported(&diff_detector, &events);
+        assert!(
+            fake_s3
+                .requests()
+                .iter()
+                .any(|request| request.method == "HEAD")
+        );
+    }
+
+    // The local target file has a different ETag from the source object, which is encrypted with
+    // SSE-KMS. The source is newer than the local file, so the object is synced.
+    #[tokio::test]
+    async fn check_target_local_source_not_aes256_mtime_mode_source_newer() {
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = start_kms_source_fake_s3().await;
+        let (mut diff_detector, has_warning, stats_receiver) =
+            create_diff_detector(fake_s3_source_args(&fake_s3, "./test_data/target/dir1/")).await;
+        let events = record_events_and_report(&mut diff_detector);
+
+        assert!(
+            diff_detector
+                .is_target_local_e_tag_different_from_source_s3(
+                    "6byte.dat",
+                    &build_source_object(FUTURE_SECS)
+                )
+                .await
+                .unwrap()
+        );
+
+        assert!(has_warning.load(Ordering::SeqCst));
+        assert!(has_sync_warning(&stats_receiver));
+        assert_source_newer_kms_reported(&diff_detector, &events);
+    }
+
+    // Without the last modified time of the target, the source cannot be shown to be newer, so
+    // the object encrypted with SSE-KMS is filtered.
+    #[tokio::test]
+    async fn check_both_s3_not_aes256_mtime_mode_without_target_last_modified() {
+        init_dummy_tracing_subscriber();
+
+        let (diff_detector, has_warning, stats_receiver) = create_diff_detector(vec![
+            "s3sync",
+            "--check-mtime-and-etag",
+            "s3://dummy-source-bucket/dir1/",
+            "s3://dummy-target-bucket/dir1/",
+        ])
+        .await;
+
+        let head_target_object_output = head_object::builders::HeadObjectOutputBuilder::default()
+            .set_content_length(Some(6))
+            .e_tag("e_tag")
+            .server_side_encryption(ServerSideEncryption::AwsKms)
+            .build();
+        assert!(
+            !diff_detector
+                .is_different(&build_source_object(2), &head_target_object_output)
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(Ordering::SeqCst));
+        assert!(has_sync_warning(&stats_receiver));
+    }
+
     fn init_dummy_tracing_subscriber() {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(

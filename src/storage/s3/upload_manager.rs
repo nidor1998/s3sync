@@ -4269,6 +4269,196 @@ mod tests {
         assert!(message.contains("5242881"), "{message}");
     }
 
+    type RecordedEvents = Arc<Mutex<Vec<(EventType, Option<String>)>>>;
+
+    // Records the type and message of every event.
+    #[derive(Clone, Default)]
+    struct RecordingEventCallback {
+        events: RecordedEvents,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::types::event_callback::EventCallback for RecordingEventCallback {
+        async fn on_event(&mut self, event_data: EventData) {
+            self.events
+                .lock()
+                .unwrap()
+                .push((event_data.event_type, event_data.message));
+        }
+    }
+
+    fn record_events(config: &mut Config) -> RecordedEvents {
+        let callback = RecordingEventCallback::default();
+        let events = callback.events.clone();
+        config
+            .event_manager
+            .register_callback(EventType::ALL_EVENTS, callback, false);
+        events
+    }
+
+    const INVALID_EXPIRES: &str = "not-a-date";
+
+    // The invalid Expires of the source object is reported, and the object is uploaded without
+    // Expires.
+    fn assert_invalid_expires_reported(
+        upload_manager: &UploadManager,
+        events: &RecordedEvents,
+        upload_request: &RecordedRequest,
+    ) {
+        assert!(upload_manager.has_warning.load(Ordering::SeqCst));
+        let expected_message =
+            format!("Invalid expires value {INVALID_EXPIRES}, falling back to None");
+        assert!(events.lock().unwrap().iter().any(|(event_type, message)| {
+            *event_type == EventType::SYNC_WARNING && message.as_deref() == Some(&expected_message)
+        }));
+        assert_eq!(upload_request.header("expires"), None);
+    }
+
+    #[tokio::test]
+    async fn singlepart_upload_with_invalid_expires_warns_and_uploads_without_expires() {
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start_with(respond_to_upload).await;
+        let mut config = build_fake_s3_config(&fake_s3, &[]);
+        let events = record_events(&mut config);
+        let mut upload_manager = build_fake_s3_upload_manager(config, 4, None).await;
+
+        let mut source_object = build_source_get_object_output(b"data".to_vec());
+        source_object.expires_string = Some(INVALID_EXPIRES.to_string());
+        upload_manager
+            .upload("target-bucket", "target-key", source_object)
+            .await
+            .unwrap();
+
+        let requests = fake_s3.requests();
+        let put_object_request = requests
+            .iter()
+            .find(|request| request.method == "PUT")
+            .unwrap();
+        assert_invalid_expires_reported(&upload_manager, &events, put_object_request);
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_with_invalid_expires_warns_and_uploads_without_expires() {
+        init_dummy_tracing_subscriber();
+
+        const SOURCE_SIZE: usize = 2 * MIB5;
+        let fake_s3 = FakeS3::start_with(|request| {
+            if request.method == "GET" {
+                return respond_to_ranged_get_object(
+                    request,
+                    SOURCE_SIZE as u64,
+                    FAKE_S3_SOURCE_E_TAG,
+                );
+            }
+            respond_to_upload(request)
+        })
+        .await;
+        let mut config = build_fake_s3_source_and_target_config(
+            &fake_s3,
+            &[
+                "--multipart-threshold",
+                "5MiB",
+                "--multipart-chunksize",
+                "5MiB",
+            ],
+        );
+        let events = record_events(&mut config);
+        let mut upload_manager =
+            build_fake_s3_upload_manager(config, SOURCE_SIZE as u64, None).await;
+
+        let mut first_chunk = build_source_get_object_output(vec![0u8; MIB5]);
+        first_chunk.expires_string = Some(INVALID_EXPIRES.to_string());
+        upload_manager
+            .upload("target-bucket", "target-key", first_chunk)
+            .await
+            .unwrap();
+
+        let requests = fake_s3.requests();
+        let create_multipart_upload_request = requests
+            .iter()
+            .find(|request| request.method == "POST" && request.target.ends_with("?uploads"))
+            .unwrap();
+        assert_invalid_expires_reported(&upload_manager, &events, create_multipart_upload_request);
+    }
+
+    struct FailPreprocessCallback;
+
+    #[async_trait::async_trait]
+    impl crate::types::preprocess_callback::PreprocessCallback for FailPreprocessCallback {
+        async fn preprocess_before_upload(
+            &mut self,
+            _key: &str,
+            _source_object: &GetObjectOutput,
+            _metadata: &mut UploadMetadata,
+        ) -> Result<()> {
+            Err(anyhow!("preprocess callback failed"))
+        }
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_fails_when_preprocess_callback_fails() {
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start_with(respond_to_upload).await;
+        let mut config = build_fake_s3_5mib_chunk_config(&fake_s3);
+        config
+            .preprocess_manager
+            .register_callback(FailPreprocessCallback);
+        let mut upload_manager = build_fake_s3_upload_manager(config, 2 * MIB5 as u64, None).await;
+
+        let error = upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(vec![0u8; MIB5]),
+            )
+            .await
+            .unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("PreprocessCallback before_upload() failed."),
+            "{message}"
+        );
+        assert!(message.contains("preprocess callback failed"), "{message}");
+        assert!(!is_callback_cancelled(&error));
+        // CreateMultipartUpload has not been sent.
+        assert!(fake_s3.requests().is_empty());
+    }
+
+    // With --auto-chunksize, an object whose ETag is not a multipart upload ETag is a single
+    // part, so the size of that part must be the size of the whole object.
+    #[tokio::test]
+    async fn auto_chunksize_upload_fails_when_single_part_size_differs_from_source_size() {
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start_with(respond_to_upload).await;
+        let config = build_fake_s3_source_and_target_config(&fake_s3, &["--auto-chunksize"]);
+        let object_parts = vec![ObjectPart::builder().size(3).build()];
+        let mut upload_manager =
+            build_fake_s3_upload_manager_with_object_parts(config, 4, None, Some(object_parts))
+                .await;
+
+        let error = upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(b"data".to_vec()),
+            )
+            .await
+            .unwrap_err();
+
+        let message = error.to_string();
+        assert!(
+            message.contains("source_total_size does not match the first object part size"),
+            "{message}"
+        );
+        assert!(message.contains("source_total_size = 4"), "{message}");
+        assert!(message.contains("first object part size = 3"), "{message}");
+        assert!(fake_s3.requests().is_empty());
+    }
+
     fn init_dummy_tracing_subscriber() {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(

@@ -4868,6 +4868,337 @@ mod tests {
         assert_eq!(fake_s3.requests().len(), 1);
     }
 
+    const MULTIPART_E_TAG: &str = "\"0123456789abcdef0123456789abcdef-2\"";
+
+    // Builds a syncer whose source and target are buckets of the fake S3 endpoint, and returns
+    // it with the receiver of the statistics that it sends.
+    async fn build_fake_s3_object_syncer(
+        fake_s3: &crate::storage::s3::fake_s3::FakeS3,
+        extra_args: &[&str],
+    ) -> (
+        ObjectSyncer,
+        async_channel::Receiver<crate::types::SyncStatistics>,
+    ) {
+        let mut args = vec![
+            "s3sync",
+            "--source-access-key",
+            "source_access_key",
+            "--source-secret-access-key",
+            "source_secret_access_key",
+            "--source-region",
+            "us-east-1",
+            "--source-endpoint-url",
+            fake_s3.endpoint_url.as_str(),
+            "--source-force-path-style",
+            "--target-access-key",
+            "target_access_key",
+            "--target-secret-access-key",
+            "target_secret_access_key",
+            "--target-region",
+            "us-east-1",
+            "--target-endpoint-url",
+            fake_s3.endpoint_url.as_str(),
+            "--target-force-path-style",
+            "--aws-max-attempts",
+            "1",
+        ];
+        args.extend_from_slice(extra_args);
+        args.extend_from_slice(&["s3://source-bucket", "s3://target-bucket"]);
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+
+        let cancellation_token = create_pipeline_cancellation_token();
+        let (stats_sender, stats_receiver) = async_channel::unbounded();
+        let StoragePair { source, target } = create_storage_pair(
+            config.clone(),
+            cancellation_token.clone(),
+            stats_sender,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        let syncer = ObjectSyncer::new(
+            Stage::new(
+                config,
+                Some(source),
+                Some(target),
+                None,
+                None,
+                cancellation_token,
+                Arc::new(AtomicBool::new(false)),
+            ),
+            0,
+            Arc::new(Mutex::new(SyncStatsReport::default())),
+            None,
+        );
+
+        (syncer, stats_receiver)
+    }
+
+    fn has_sync_error(
+        stats_receiver: &async_channel::Receiver<crate::types::SyncStatistics>,
+    ) -> bool {
+        std::iter::from_fn(|| stats_receiver.try_recv().ok())
+            .any(|stats| matches!(stats, SyncError { .. }))
+    }
+
+    fn has_sync_warning(
+        stats_receiver: &async_channel::Receiver<crate::types::SyncStatistics>,
+    ) -> bool {
+        std::iter::from_fn(|| stats_receiver.try_recv().ok())
+            .any(|stats| matches!(stats, SyncWarning { .. }))
+    }
+
+    // A multipart upload object always has object parts, so no object parts means that the
+    // source storage does not support GetObjectAttributes.
+    #[tokio::test]
+    async fn get_object_parts_if_necessary_fails_without_parts_attributes_of_multipart_object() {
+        use crate::storage::s3::fake_s3::FakeS3;
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start(|_| {
+            (
+                200,
+                "<GetObjectAttributesResponse></GetObjectAttributesResponse>",
+            )
+        })
+        .await;
+        let (syncer, stats_receiver) = build_fake_s3_object_syncer(&fake_s3, &[]).await;
+
+        let error = syncer
+            .get_object_parts_if_necessary(
+                "key",
+                None,
+                Some(MULTIPART_E_TAG),
+                5 * 1024 * 1024,
+                Some(&[ChecksumAlgorithm::Sha256]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "failed to get object attributes information."
+        );
+        assert!(has_sync_error(&stats_receiver));
+    }
+
+    #[tokio::test]
+    async fn get_object_parts_if_necessary_fails_when_first_part_attribute_differs_from_first_chunk()
+     {
+        use crate::storage::s3::fake_s3::FakeS3;
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start(|_| {
+            (
+                200,
+                "<GetObjectAttributesResponse><ObjectParts>\
+                 <PartsCount>2</PartsCount><IsTruncated>false</IsTruncated>\
+                 <Part><PartNumber>1</PartNumber><Size>5242880</Size></Part>\
+                 <Part><PartNumber>2</PartNumber><Size>1048576</Size></Part>\
+                 </ObjectParts></GetObjectAttributesResponse>",
+            )
+        })
+        .await;
+        let (syncer, stats_receiver) =
+            build_fake_s3_object_syncer(&fake_s3, &["--auto-chunksize"]).await;
+
+        // The first chunk was downloaded with a different size from the first part.
+        let error = syncer
+            .get_object_parts_if_necessary(
+                "key",
+                None,
+                Some(MULTIPART_E_TAG),
+                4 * 1024 * 1024,
+                Some(&[ChecksumAlgorithm::Sha256]),
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "object parts(attribute) size does not match content length."
+        );
+        assert!(has_sync_error(&stats_receiver));
+    }
+
+    // With --auto-chunksize, the object parts of a multipart upload object are read with
+    // HeadObject and partNumber. No parts count means that the source storage does not support
+    // partNumber.
+    #[tokio::test]
+    async fn get_object_parts_if_necessary_fails_without_parts_of_multipart_object() {
+        use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start_with(|_| FakeResponse::xml(200, "")).await;
+        let (syncer, stats_receiver) =
+            build_fake_s3_object_syncer(&fake_s3, &["--auto-chunksize"]).await;
+
+        let error = syncer
+            .get_object_parts_if_necessary(
+                "key",
+                None,
+                Some(MULTIPART_E_TAG),
+                5 * 1024 * 1024,
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.to_string(), "failed to get object parts information.");
+        assert!(has_sync_error(&stats_receiver));
+        assert!(
+            fake_s3
+                .requests()
+                .iter()
+                .all(|request| request.method == "HEAD" && request.target.contains("partNumber=1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn get_object_parts_if_necessary_fails_when_first_part_differs_from_first_chunk() {
+        use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
+
+        init_dummy_tracing_subscriber();
+
+        // The first part of the single part object is 3 bytes.
+        let fake_s3 = FakeS3::start_with(|_| FakeResponse {
+            status: 200,
+            headers: vec![("x-amz-mp-parts-count".to_string(), "1".to_string())],
+            body: b"abc".to_vec(),
+        })
+        .await;
+        let (syncer, stats_receiver) =
+            build_fake_s3_object_syncer(&fake_s3, &["--auto-chunksize"]).await;
+
+        let error = syncer
+            .get_object_parts_if_necessary("key", None, Some(MULTIPART_E_TAG), 5, None, false, None)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            "object parts size does not match content length."
+        );
+        assert!(has_sync_error(&stats_receiver));
+    }
+
+    // With a ranged download, the final checksum is read with HeadObject. If it fails, the
+    // checksum cannot be verified, and a warning is reported.
+    #[tokio::test]
+    async fn get_final_checksum_with_range_warns_when_head_object_fails() {
+        use crate::storage::s3::fake_s3::FakeS3;
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start(|_| (500, "<Error><Code>InternalError</Code></Error>")).await;
+        let (syncer, stats_receiver) =
+            build_fake_s3_object_syncer(&fake_s3, &["--enable-additional-checksum"]).await;
+
+        let get_object_output = GetObjectOutput::builder()
+            .e_tag(MULTIPART_E_TAG)
+            .checksum_crc64_nvme("ZfX5vT9m/o8=")
+            .build();
+        let object = crc64nvme_source_object();
+
+        let final_checksum = syncer
+            .get_final_checksum(
+                &get_object_output,
+                Some("bytes=0-5242879".to_string()),
+                object.clone(),
+                object.checksum_algorithm(),
+            )
+            .await;
+
+        assert_eq!(final_checksum, None);
+        assert!(
+            syncer
+                .base
+                .has_warning
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert!(has_sync_warning(&stats_receiver));
+        assert_eq!(fake_s3.requests()[0].method, "HEAD");
+    }
+
+    // Answers ListObjectAnnotations of the source with no annotations, and that of the target
+    // with `target_status`.
+    fn respond_to_list_object_annotations(
+        request: &crate::storage::s3::fake_s3::RecordedRequest,
+        target_status: u16,
+    ) -> crate::storage::s3::fake_s3::FakeResponse {
+        use crate::storage::s3::fake_s3::FakeResponse;
+
+        if request.target.starts_with("/source-bucket/") {
+            return FakeResponse::xml(
+                200,
+                "<ListObjectAnnotationsOutput></ListObjectAnnotationsOutput>",
+            );
+        }
+        let code = if target_status == 404 {
+            "NoSuchKey"
+        } else {
+            "InternalError"
+        };
+        FakeResponse::xml(
+            target_status,
+            &format!("<Error><Code>{code}</Code></Error>"),
+        )
+    }
+
+    const ANNOTATIONS_REPORT_ARGS: [&str; 2] =
+        ["--report-sync-status", "--report-annotations-sync-status"];
+
+    // In the report mode, a target object that does not exist is not an error.
+    #[tokio::test]
+    async fn check_annotations_sync_status_ignores_target_not_found() {
+        use crate::storage::s3::fake_s3::FakeS3;
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 =
+            FakeS3::start_with(|request| respond_to_list_object_annotations(request, 404)).await;
+        let (syncer, _) = build_fake_s3_object_syncer(&fake_s3, &ANNOTATIONS_REPORT_ARGS).await;
+
+        syncer.check_annotations_sync_status("key").await.unwrap();
+
+        assert!(
+            fake_s3
+                .requests()
+                .iter()
+                .any(|request| request.target.starts_with("/target-bucket/"))
+        );
+    }
+
+    #[tokio::test]
+    async fn check_annotations_sync_status_fails_when_target_listing_fails() {
+        use crate::storage::s3::fake_s3::FakeS3;
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 =
+            FakeS3::start_with(|request| respond_to_list_object_annotations(request, 500)).await;
+        let (syncer, _) = build_fake_s3_object_syncer(&fake_s3, &ANNOTATIONS_REPORT_ARGS).await;
+
+        let error = syncer
+            .check_annotations_sync_status("key")
+            .await
+            .unwrap_err();
+
+        assert!(!is_not_found_error(&error));
+        assert!(
+            format!("{error:#}").contains("list_object_annotations() failed"),
+            "{error:#}"
+        );
+    }
+
     #[tokio::test]
     async fn sync_or_delete_object_fails_when_first_chunk_total_size_differs() {
         init_dummy_tracing_subscriber();
