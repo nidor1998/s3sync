@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use aws_sdk_s3::types::Object;
 use tracing::{debug, error};
 
@@ -17,10 +17,13 @@ impl DiffLister {
         Self { base }
     }
 
+    /// `unlisted_keys` are the keys of the paths that the source listing did not find (see
+    /// `StorageTrait::unlisted_keys()`).
     pub async fn list(
         &self,
         source_key_map: &ObjectKeyMap,
         target_key_map: &ObjectKeyMap,
+        unlisted_keys: &[String],
     ) -> Result<()> {
         // This is special for test emulation.
         #[allow(clippy::collapsible_if)]
@@ -39,43 +42,31 @@ impl DiffLister {
 
         let diff_set = generate_diff(source_key_map, target_key_map);
 
+        self.check_unlisted_keys(&diff_set, unlisted_keys)?;
+
         for key in diff_set {
             if self.base.cancellation_token.is_cancelled() {
                 debug!("list() canceled.");
                 break;
             }
 
-            // We don't build a filter pipeline Because a filter pipeline is too complex for this operation.
-            if !self.base.config.delete_excluded
-                && self.base.config.filter_config.exclude_regex.is_some()
-            {
-                let match_result = self
+            if self.is_excluded(&key)? {
+                let exclude_regex = self
                     .base
                     .config
                     .filter_config
                     .exclude_regex
                     .as_ref()
                     .unwrap()
-                    .is_match(&key)?;
+                    .as_str();
 
-                if match_result {
-                    let exclude_regex = self
-                        .base
-                        .config
-                        .filter_config
-                        .exclude_regex
-                        .as_ref()
-                        .unwrap()
-                        .as_str();
+                debug!(
+                    key = key,
+                    exclude_regex = exclude_regex,
+                    "delete object filtered."
+                );
 
-                    debug!(
-                        key = key,
-                        exclude_regex = exclude_regex,
-                        "delete object filtered."
-                    );
-
-                    continue;
-                }
+                continue;
             }
 
             let object = S3syncObject::NotVersioning(
@@ -90,6 +81,73 @@ impl DiffLister {
 
         Ok(())
     }
+
+    /// Whether --filter-exclude-regex keeps the object from being deleted.
+    ///
+    /// We don't build a filter pipeline Because a filter pipeline is too complex for this operation.
+    fn is_excluded(&self, key: &str) -> Result<bool> {
+        if self.base.config.delete_excluded {
+            return Ok(false);
+        }
+
+        let Some(exclude_regex) = self.base.config.filter_config.exclude_regex.as_ref() else {
+            return Ok(false);
+        };
+
+        Ok(exclude_regex.is_match(key)?)
+    }
+
+    /// Fails before any object is deleted if an object to delete is at or under a path that the
+    /// source listing did not find: the object may still exist in the source, e.g. on a disk
+    /// that is not mounted, or in a directory renamed while listing.
+    fn check_unlisted_keys(
+        &self,
+        diff_set: &HashSet<String>,
+        unlisted_keys: &[String],
+    ) -> Result<()> {
+        if unlisted_keys.is_empty() {
+            return Ok(());
+        }
+
+        // Source keys are compared with target keys as key map keys.
+        let unlisted_keys: Vec<_> = unlisted_keys
+            .iter()
+            .map(|unlisted_key| self.base.config.key_map_key(unlisted_key))
+            .collect();
+
+        for key in diff_set {
+            if self.is_excluded(key)? {
+                continue;
+            }
+
+            let Some(unlisted_key) = unlisted_keys
+                .iter()
+                .find(|unlisted_key| is_key_under(key, unlisted_key))
+            else {
+                continue;
+            };
+
+            let path = if unlisted_key.is_empty() {
+                "the source root".to_string()
+            } else {
+                format!("{unlisted_key:?}")
+            };
+            return Err(anyhow!(
+                "{key:?} would be deleted, but {path} was not found while listing the source (removed while listing, or a symlink whose target is not found). It may still exist in the source, so nothing has been deleted."
+            ));
+        }
+
+        Ok(())
+    }
+}
+
+/// Whether the key is the unlisted key, or a key under it. An empty unlisted key is the listed
+/// root, which every key is under.
+fn is_key_under(key: &str, unlisted_key: &str) -> bool {
+    unlisted_key.is_empty()
+        || key
+            .strip_prefix(unlisted_key)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 fn generate_diff(source_key_map: &ObjectKeyMap, target_key_map: &ObjectKeyMap) -> HashSet<String> {
@@ -260,7 +318,7 @@ mod tests {
 
         assert!(
             diff_lister
-                .list(&source_key_map, &target_key_map)
+                .list(&source_key_map, &target_key_map, &[])
                 .await
                 .is_ok()
         );
@@ -295,6 +353,145 @@ mod tests {
             &ObjectKeyMap::new(Mutex::new(source_key_map)),
             &ObjectKeyMap::new(Mutex::new(target_key_map)),
         );
+    }
+
+    fn build_delete_test_config(exclude_regex: &str) -> crate::Config {
+        use crate::Config;
+        use crate::config::args::parse_from_args;
+
+        let args = vec![
+            "s3sync",
+            "--allow-both-local-storage",
+            "--delete",
+            "--filter-exclude-regex",
+            exclude_regex,
+            "./test_data/source/dir1/",
+            "./test_data/target/dir1/",
+        ];
+        Config::try_from(parse_from_args(args).unwrap()).unwrap()
+    }
+
+    fn build_key_map(keys: &[&str]) -> ObjectKeyMap {
+        let mut key_map = HashMap::new();
+        for key in keys {
+            key_map.insert(
+                ObjectKey::KeyString(key.to_string()),
+                ObjectEntry {
+                    last_modified: DateTime::from_secs(1),
+                    content_length: 1,
+                    e_tag: None,
+                },
+            );
+        }
+        ObjectKeyMap::new(Mutex::new(key_map))
+    }
+
+    /// Runs the DiffLister with an empty source and returns its result and the keys it sent for
+    /// deletion.
+    async fn list_diff(
+        exclude_regex: &str,
+        target_keys: &[&str],
+        unlisted_keys: &[String],
+    ) -> (Result<()>, HashSet<String>) {
+        use crate::pipeline::stage::Stage;
+        use crate::types::token::create_pipeline_cancellation_token;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let (sender, receiver) = async_channel::bounded::<S3syncObject>(1000);
+        let stage = Stage::new(
+            build_delete_test_config(exclude_regex),
+            None,
+            None,
+            None,
+            Some(sender),
+            create_pipeline_cancellation_token(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let diff_lister = DiffLister::new(stage);
+
+        let result = diff_lister
+            .list(
+                &build_key_map(&[]),
+                &build_key_map(target_keys),
+                unlisted_keys,
+            )
+            .await;
+
+        let mut sent_keys = HashSet::new();
+        while let Ok(object) = receiver.try_recv() {
+            sent_keys.insert(object.key().to_string());
+        }
+        (result, sent_keys)
+    }
+
+    #[tokio::test]
+    async fn list_fails_before_deleting_an_object_under_an_unlisted_key() {
+        init_dummy_tracing_subscriber();
+
+        // cache/keep.dat is not excluded, and the source listing could not list cache, so the
+        // object may still exist in the source: nothing is deleted.
+        let (result, sent_keys) = list_diff(
+            "^cache/tmp",
+            &["cache/keep.dat", "cache/tmp.dat", "stale.dat"],
+            &["cache".to_string()],
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(sent_keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_deletes_when_every_object_under_an_unlisted_key_is_excluded() {
+        init_dummy_tracing_subscriber();
+
+        let (result, sent_keys) = list_diff(
+            "^cache/",
+            &["cache/keep.dat", "cache/tmp.dat", "cachex.dat", "stale.dat"],
+            &["cache".to_string()],
+        )
+        .await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            sent_keys,
+            HashSet::from(["cachex.dat".to_string(), "stale.dat".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn list_fails_before_deleting_an_object_under_an_unlisted_root() {
+        init_dummy_tracing_subscriber();
+
+        // The source root itself could not be listed: every object is under it.
+        let (result, sent_keys) = list_diff(
+            "^cache/",
+            &["cache/keep.dat", "stale.dat"],
+            &[String::new()],
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert!(sent_keys.is_empty());
+
+        // Nothing is deleted if every object is excluded.
+        let (result, sent_keys) = list_diff("^cache/", &["cache/keep.dat"], &[String::new()]).await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(sent_keys.is_empty());
+    }
+
+    #[test]
+    fn is_key_under_test() {
+        assert!(is_key_under("cache", "cache"));
+        assert!(is_key_under("cache/keep.dat", "cache"));
+        assert!(is_key_under("cache/sub/keep.dat", "cache"));
+        assert!(!is_key_under("cachex.dat", "cache"));
+        assert!(!is_key_under("cach", "cache"));
+        assert!(is_key_under("stale.dat", ""));
+        assert!(is_key_under("dir/cache/keep.dat", "dir/cache"));
+        assert!(!is_key_under("cache/keep.dat", "dir/cache"));
     }
 
     fn init_dummy_tracing_subscriber() {
