@@ -5723,13 +5723,17 @@ mod tests {
         let file_path = sub_dir.join("file.dat");
         fs::write(&file_path, b"data").unwrap();
 
-        let entry = WalkDir::new(&file_path)
+        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
+
+        // Walk from the listed root, as the listing does: the key is the entry path without the
+        // root as given ("...\.tmpX/" on Windows), which a path joined to temp_dir does not start
+        // with.
+        let entry = WalkDir::new(&target_path)
             .into_iter()
-            .next()
-            .unwrap()
+            .map(Result::unwrap)
+            .find(|entry| entry.file_type().is_file())
             .unwrap();
 
-        let target_path = format!("{}/", temp_dir.path().to_str().unwrap());
         let config = build_listing_test_config_with_args(
             &target_path,
             "1",
