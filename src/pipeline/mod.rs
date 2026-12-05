@@ -741,12 +741,15 @@ impl Pipeline {
 
         let source_key_map = self.source_key_map.clone().unwrap();
         let target_key_map = self.target_key_map.clone().unwrap();
+        // The source listing has completed.
+        let unlisted_keys = self.source.unlisted_keys();
         self.spawn_stage_task(async move {
-            let join_result =
-                tokio::spawn(
-                    async move { diff_lister.list(&source_key_map, &target_key_map).await },
-                )
-                .await;
+            let join_result = tokio::spawn(async move {
+                diff_lister
+                    .list(&source_key_map, &target_key_map, &unlisted_keys)
+                    .await
+            })
+            .await;
             if join_result.is_err() || join_result.as_ref().unwrap().is_err() {
                 cancellation_token.cancel();
 
@@ -2125,6 +2128,106 @@ mod tests {
         .await;
 
         assert!(target_dir.path().join("a").exists());
+    }
+
+    /// Syncs a local source holding `file.dat` and a dangling symlink `cache` to a local target
+    /// holding `cache/keep.dat`, `cache/tmp.dat` and `stale.dat`, with --delete. Returns the
+    /// pipeline's error messages.
+    #[cfg(target_family = "unix")]
+    async fn run_delete_with_dangling_symlink(
+        extra_args: &[&str],
+        target_dir: &std::path::Path,
+    ) -> Option<Vec<String>> {
+        let source_dir = tempfile::tempdir().unwrap();
+        std::fs::write(source_dir.path().join("file.dat"), "data").unwrap();
+        // The symlink's target may be a disk that is not mounted.
+        std::os::unix::fs::symlink("missing", source_dir.path().join("cache")).unwrap();
+
+        std::fs::create_dir(target_dir.join("cache")).unwrap();
+        std::fs::write(target_dir.join("cache").join("keep.dat"), "keep").unwrap();
+        std::fs::write(target_dir.join("cache").join("tmp.dat"), "tmp").unwrap();
+        std::fs::write(target_dir.join("stale.dat"), "stale").unwrap();
+
+        let source_path = format!("{}/", source_dir.path().to_str().unwrap());
+        let target_path = format!("{}/", target_dir.to_str().unwrap());
+        let mut args = vec!["s3sync", "--allow-both-local-storage", "--delete"];
+        args.extend_from_slice(extra_args);
+        args.extend_from_slice(&[&source_path, &target_path]);
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+
+        let mut pipeline = Pipeline::new(config, create_pipeline_cancellation_token()).await;
+        pipeline.run().await;
+
+        assert_eq!(
+            pipeline.has_error(),
+            pipeline.get_error_messages().is_some()
+        );
+        pipeline.get_error_messages()
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn delete_succeeds_when_exclude_regex_covers_a_dangling_symlink() {
+        init_dummy_tracing_subscriber();
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let error_messages = run_delete_with_dangling_symlink(
+            &["--filter-exclude-regex", "^cache/"],
+            target_dir.path(),
+        )
+        .await;
+
+        assert!(error_messages.is_none(), "{error_messages:?}");
+        assert!(target_dir.path().join("file.dat").exists());
+        assert!(target_dir.path().join("cache").join("keep.dat").exists());
+        assert!(target_dir.path().join("cache").join("tmp.dat").exists());
+        assert!(!target_dir.path().join("stale.dat").exists());
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn delete_fails_when_exclude_regex_does_not_cover_a_dangling_symlink() {
+        init_dummy_tracing_subscriber();
+
+        // cache/keep.dat is not excluded, so it would be deleted although the disk that holds it
+        // in the source may only be unmounted: the sync fails before deleting anything.
+        let target_dir = tempfile::tempdir().unwrap();
+        let error_messages = run_delete_with_dangling_symlink(
+            &["--filter-exclude-regex", "^cache/tmp"],
+            target_dir.path(),
+        )
+        .await
+        .unwrap();
+
+        // The source listing has left the symlink to the delete stage.
+        assert_eq!(error_messages.len(), 1);
+        assert!(
+            error_messages[0].contains(r#""cache/keep.dat" would be deleted"#),
+            "{error_messages:?}"
+        );
+        assert!(target_dir.path().join("cache").join("keep.dat").exists());
+        assert!(target_dir.path().join("cache").join("tmp.dat").exists());
+        assert!(target_dir.path().join("stale.dat").exists());
+    }
+
+    #[tokio::test]
+    #[cfg(target_family = "unix")]
+    async fn delete_fails_on_a_dangling_symlink_with_delete_excluded() {
+        init_dummy_tracing_subscriber();
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let error_messages = run_delete_with_dangling_symlink(
+            &["--filter-exclude-regex", "^cache/", "--delete-excluded"],
+            target_dir.path(),
+        )
+        .await
+        .unwrap();
+
+        // The source listing fails at once.
+        assert_eq!(error_messages.len(), 1);
+        assert!(error_messages[0].contains("list(): "), "{error_messages:?}");
+        assert!(target_dir.path().join("cache").join("keep.dat").exists());
+        assert!(target_dir.path().join("stale.dat").exists());
     }
 
     fn init_dummy_tracing_subscriber() {

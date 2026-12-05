@@ -247,6 +247,16 @@ pub trait StorageTrait: DynClone {
     fn get_rate_limit_bandwidth(&self) -> Option<Arc<RateLimiter>>;
     fn generate_copy_source_key(&self, key: &str, version_id: Option<String>) -> String;
     fn set_warning(&self);
+    /// The keys of the paths that the source listing with --delete did not find (a file or
+    /// directory removed while listing, or a symlink whose target is not found), and skipped
+    /// because --filter-exclude-regex may keep every object under them from being deleted.
+    ///
+    /// An empty key is the listed root, which every key is under. The delete stage fails before
+    /// deleting anything if it would delete an object at or under one of them. Only a local
+    /// storage records them.
+    fn unlisted_keys(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 #[rustfmt::skip] // For coverage tool incorrectness
