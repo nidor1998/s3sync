@@ -2824,7 +2824,9 @@ fn is_not_found_error(result: &Error) -> bool {
     if let Some(SdkError::ServiceError(e)) =
         result.downcast_ref::<SdkError<GetObjectError, Response<SdkBody>>>()
     {
-        if e.err().is_no_such_key() {
+        // NoSuchVersion: the listed version has been removed, e.g. by a lifecycle rule. Like a
+        // removed key, it is skipped. It has no modeled error, so the code is compared.
+        if e.err().is_no_such_key() || e.err().meta().code() == Some("NoSuchVersion") {
             return true;
         }
     }
@@ -3678,6 +3680,19 @@ mod tests {
             build_get_object_tagging_not_found_error()
         )));
 
+        // A version removed after the listing, e.g. by a lifecycle rule.
+        assert!(is_not_found_error(&anyhow!(
+            build_get_object_generic_error("NoSuchVersion", 404)
+        )));
+        assert!(is_not_found_error(
+            &anyhow!(build_get_object_generic_error("NoSuchVersion", 404))
+                .context("pipeline::syncer::get_object() failed.")
+        ));
+        // The bucket is missing: this must not be skipped object by object.
+        assert!(!is_not_found_error(&anyhow!(
+            build_get_object_generic_error("NoSuchBucket", 404)
+        )));
+
         assert!(!is_not_found_error(&anyhow!(
             build_get_object_timeout_error()
         )));
@@ -4063,6 +4078,20 @@ mod tests {
             aws_sdk_s3::types::error::builders::NoSuchKeyBuilder::default().build(),
         );
         let response = Response::new(StatusCode::try_from(404).unwrap(), SdkBody::from(r#""#));
+
+        SdkError::service_error(get_object_error, response)
+    }
+
+    fn build_get_object_generic_error(
+        code: &str,
+        status: u16,
+    ) -> SdkError<GetObjectError, Response<SdkBody>> {
+        let get_object_error = GetObjectError::generic(
+            aws_sdk_s3::error::ErrorMetadata::builder()
+                .code(code)
+                .build(),
+        );
+        let response = Response::new(StatusCode::try_from(status).unwrap(), SdkBody::from(r#""#));
 
         SdkError::service_error(get_object_error, response)
     }
