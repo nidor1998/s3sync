@@ -2126,10 +2126,12 @@ fn is_skipped_not_found_walkdir_error(error: &walkdir::Error, sync_with_delete: 
         return true;
     }
 
-    // A dangling symlink itself still exists.
-    error
-        .path()
-        .is_some_and(|path| path.symlink_metadata().is_ok())
+    // A dangling symlink itself still exists. Anything else at the path, e.g. a directory moved
+    // there after the listed one vanished, may have files that have not been listed.
+    error.path().is_some_and(|path| {
+        path.symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    })
 }
 
 /// Decides whether a WalkDir error must fail the listing.
@@ -5427,6 +5429,42 @@ mod tests {
             assert!(!cancellation_token.is_cancelled());
             assert!(!has_warning.load(Ordering::SeqCst));
             assert_eq!(receiver.len(), 1);
+        }
+    }
+
+    #[test]
+    fn not_found_walkdir_error_of_a_replaced_directory_is_not_skipped_with_delete() {
+        init_dummy_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+
+        // The directory vanishes while it is listed, and another one is moved to its path before
+        // the error is checked, e.g. by `mv dir dir.old && mv dir.new dir`.
+        let replaced_dir = temp_dir.path().join("replaced");
+        let error = walkdir::WalkDir::new(&replaced_dir)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap_err();
+        std::fs::create_dir(&replaced_dir).unwrap();
+
+        // Its files were not listed, so with --delete the error must not be skipped.
+        assert!(!is_skipped_not_found_walkdir_error(&error, true));
+        assert!(is_skipped_not_found_walkdir_error(&error, false));
+
+        #[cfg(target_family = "unix")]
+        {
+            let dangling = temp_dir.path().join("dangling");
+            std::os::unix::fs::symlink("missing", &dangling).unwrap();
+            let error = walkdir::WalkDir::new(&dangling)
+                .follow_links(true)
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap_err();
+
+            assert!(is_skipped_not_found_walkdir_error(&error, true));
+            assert!(is_skipped_not_found_walkdir_error(&error, false));
         }
     }
 
