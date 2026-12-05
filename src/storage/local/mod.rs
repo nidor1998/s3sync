@@ -1226,6 +1226,7 @@ impl LocalStorage {
                     if is_skipped_not_found_walkdir_error(&e, sync_with_delete) {
                         continue;
                     }
+                    let dangling_symlink = is_dangling_symlink_walkdir_error(&e);
 
                     let path = e
                         .path()
@@ -1239,7 +1240,11 @@ impl LocalStorage {
                     self.set_warning();
 
                     let error = e.to_string();
-                    let message = "failed to list local files.";
+                    let message = if dangling_symlink {
+                        "symlink target not found. skipping."
+                    } else {
+                        "failed to list local files."
+                    };
                     warn!(path = path, error = error, message);
 
                     let mut event_data = EventData::new(EventType::SYNC_WARNING);
@@ -1247,7 +1252,8 @@ impl LocalStorage {
                     event_data.message = Some(format!("{message}: {error}"));
                     self.config.event_manager.trigger_event(event_data).await;
 
-                    if is_fatal_walkdir_error(&e, warn_as_error, sync_with_delete) {
+                    if is_fatal_walkdir_error(&e, warn_as_error, sync_with_delete, dangling_symlink)
+                    {
                         self.cancellation_token.cancel();
                         return Err(anyhow!("failed to local list(): {:?}.", e));
                     }
@@ -1481,6 +1487,7 @@ impl StorageTrait for LocalStorage {
                 if is_skipped_not_found_walkdir_error(&e, sync_with_delete) {
                     continue;
                 }
+                let dangling_symlink = is_dangling_symlink_walkdir_error(&e);
 
                 let path = e
                     .path()
@@ -1494,7 +1501,11 @@ impl StorageTrait for LocalStorage {
                 self.set_warning();
 
                 let error = e.to_string();
-                let message = "failed to list local files.";
+                let message = if dangling_symlink {
+                    "symlink target not found. skipping."
+                } else {
+                    "failed to list local files."
+                };
                 warn!(path = path, error = error, message);
 
                 let mut event_data = EventData::new(EventType::SYNC_WARNING);
@@ -1502,7 +1513,7 @@ impl StorageTrait for LocalStorage {
                 event_data.message = Some(format!("{message}: {error}"));
                 self.config.event_manager.trigger_event(event_data).await;
 
-                if is_fatal_walkdir_error(&e, warn_as_error, sync_with_delete) {
+                if is_fatal_walkdir_error(&e, warn_as_error, sync_with_delete, dangling_symlink) {
                     self.cancellation_token.cancel();
                     return Err(anyhow!("failed to list(): {:?}.", e));
                 }
@@ -2111,26 +2122,37 @@ async fn simulate_not_found_test_case() {
 /// path is skipped without a warning.
 ///
 /// A NotFound error is reported for a dangling symlink, and for a file or directory removed
-/// (or renamed) while the listing is running. A dangling symlink hides no file. A removed entry
-/// is skipped too, except in the source listing with --delete (`sync_with_delete`): the files may
-/// still exist elsewhere, e.g. in a renamed directory, and the incomplete listing would delete
-/// their objects from the target, so it goes through `is_fatal_walkdir_error()` instead.
+/// (or renamed) while the listing is running. Both are skipped, except in the source listing
+/// with --delete (`sync_with_delete`), where the objects under the path are deleted from the
+/// target. A removed entry's files may still exist elsewhere, e.g. in a renamed directory, and
+/// a dangling symlink may point to a disk that is not mounted, so the error is reported and goes
+/// through `is_fatal_walkdir_error()` instead.
 fn is_skipped_not_found_walkdir_error(error: &walkdir::Error, sync_with_delete: bool) -> bool {
+    !sync_with_delete
+        && error
+            .io_error()
+            .is_some_and(|io_error| io_error.kind() == io::ErrorKind::NotFound)
+}
+
+/// Whether a WalkDir error is a NotFound error on a symlink whose target still does not exist.
+///
+/// A symlink repointed to an existing target after WalkDir failed on it (e.g. a release-style
+/// `current` symlink switched to a new directory), or whose target has been created since, is
+/// not dangling: the files under it were not listed. Anything else at the path is a file or
+/// directory recreated after WalkDir failed on it, whose entries were not listed either.
+fn is_dangling_symlink_walkdir_error(error: &walkdir::Error) -> bool {
     let not_found = error
         .io_error()
         .is_some_and(|io_error| io_error.kind() == io::ErrorKind::NotFound);
     if !not_found {
         return false;
     }
-    if !sync_with_delete {
-        return true;
-    }
 
-    // A dangling symlink itself still exists. Anything else at the path is a file or directory
-    // recreated after WalkDir failed on it, whose entries were not listed.
     error.path().is_some_and(|path| {
         path.symlink_metadata()
             .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            && std::fs::metadata(path)
+                .is_err_and(|io_error| io_error.kind() == io::ErrorKind::NotFound)
     })
 }
 
@@ -2138,13 +2160,17 @@ fn is_skipped_not_found_walkdir_error(error: &walkdir::Error, sync_with_delete: 
 ///
 /// With `--delete`, only a real I/O failure is fatal, because it can hide source files and so
 /// cause target objects to be deleted by mistake. A symlink loop has no I/O error and hides
-/// nothing: the files behind it are listed through their real path.
+/// nothing: the files behind it are listed through their real path. A dangling symlink
+/// (`dangling_symlink`, from `is_dangling_symlink_walkdir_error()`) is only a warning: nothing
+/// can be listed through it until its target exists again. The caller checks it only once, as
+/// the symlink can change while the listing is running.
 fn is_fatal_walkdir_error(
     error: &walkdir::Error,
     warn_as_error: bool,
     sync_with_delete: bool,
+    dangling_symlink: bool,
 ) -> bool {
-    warn_as_error || (sync_with_delete && error.io_error().is_some())
+    warn_as_error || (sync_with_delete && error.io_error().is_some() && !dangling_symlink)
 }
 
 /// Whether the error is a NotFound I/O error, which means that a listed file has been removed.
@@ -5400,7 +5426,7 @@ mod tests {
 
     #[tokio::test]
     #[cfg(target_family = "unix")]
-    async fn list_storage_dangling_symlink_is_not_fatal_for_sync_with_delete() {
+    async fn list_storage_dangling_symlink_is_a_warning_for_sync_with_delete() {
         init_dummy_tracing_subscriber();
 
         use std::fs;
@@ -5415,7 +5441,8 @@ mod tests {
             let config = build_parallel_listing_test_config(&target_path, max_parallel_listings);
             assert!(config.follow_symlinks);
 
-            // The dangling symlink hides no file, so the listing is complete without it.
+            // With --delete, the objects under the symlink's key are deleted from the target, so
+            // the dangling symlink is reported, but the rest of the listing goes on.
             let cancellation_token = create_pipeline_cancellation_token();
             let has_warning = Arc::new(AtomicBool::new(false));
             let storage = build_local_storage_struct(
@@ -5427,8 +5454,35 @@ mod tests {
             let result = storage.list_objects(&sender, 1000, false, true).await;
             assert!(result.is_ok(), "{result:?}");
             assert!(!cancellation_token.is_cancelled());
+            assert!(has_warning.load(Ordering::SeqCst));
+            assert_eq!(receiver.len(), 1);
+
+            // Without --delete, the dangling symlink is skipped silently.
+            let cancellation_token = create_pipeline_cancellation_token();
+            let has_warning = Arc::new(AtomicBool::new(false));
+            let storage = build_local_storage_struct(
+                &config,
+                cancellation_token.clone(),
+                has_warning.clone(),
+            );
+            let (sender, receiver) = async_channel::bounded::<S3syncObject>(1000);
+            let result = storage.list_objects(&sender, 1000, false, false).await;
+            assert!(result.is_ok(), "{result:?}");
+            assert!(!cancellation_token.is_cancelled());
             assert!(!has_warning.load(Ordering::SeqCst));
             assert_eq!(receiver.len(), 1);
+
+            // With --delete, --warn-as-error makes the warning fatal.
+            let cancellation_token = create_pipeline_cancellation_token();
+            let storage = build_local_storage_struct(
+                &config,
+                cancellation_token.clone(),
+                Arc::new(AtomicBool::new(false)),
+            );
+            let (sender, _receiver) = async_channel::bounded::<S3syncObject>(1000);
+            let result = storage.list_objects(&sender, 1000, true, true).await;
+            assert!(result.is_err());
+            assert!(cancellation_token.is_cancelled());
         }
     }
 
@@ -5440,12 +5494,41 @@ mod tests {
         let error = WalkDir::new(&path).into_iter().next().unwrap().unwrap_err();
         assert!(is_skipped_not_found_walkdir_error(&error, false));
         assert!(!is_skipped_not_found_walkdir_error(&error, true));
+        assert!(!is_dangling_symlink_walkdir_error(&error));
 
         // The directory is recreated after WalkDir has failed on it, so its entries were not
         // listed: with --delete, the error is not skipped.
         std::fs::create_dir(&path).unwrap();
         assert!(is_skipped_not_found_walkdir_error(&error, false));
         assert!(!is_skipped_not_found_walkdir_error(&error, true));
+        assert!(!is_dangling_symlink_walkdir_error(&error));
+        assert!(is_fatal_walkdir_error(&error, false, true, false));
+    }
+
+    #[test]
+    #[cfg(target_family = "unix")]
+    fn is_dangling_symlink_walkdir_error_repointed_symlink() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let link = temp_dir.path().join("current");
+        std::os::unix::fs::symlink("release1", &link).unwrap();
+
+        let error = WalkDir::new(&link)
+            .follow_links(true)
+            .into_iter()
+            .next()
+            .unwrap()
+            .unwrap_err();
+        assert!(is_dangling_symlink_walkdir_error(&error));
+        assert!(!is_fatal_walkdir_error(&error, false, true, true));
+        assert!(is_fatal_walkdir_error(&error, true, true, true));
+
+        // The symlink is repointed to an existing directory after WalkDir has failed on it, so
+        // the files under it were not listed: with --delete, the error is fatal.
+        std::fs::create_dir(temp_dir.path().join("release2")).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("release2", &link).unwrap();
+        assert!(!is_dangling_symlink_walkdir_error(&error));
+        assert!(is_fatal_walkdir_error(&error, false, true, false));
     }
 
     #[tokio::test]
