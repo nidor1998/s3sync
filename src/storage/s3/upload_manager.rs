@@ -18,6 +18,7 @@ use aws_sdk_s3::types::{
 use aws_smithy_runtime_api::http::Response as HttpResponse;
 use aws_smithy_types_convert::date_time::DateTimeExt;
 use base64::{Engine as _, engine::general_purpose};
+use futures::FutureExt;
 use futures::stream::{FuturesUnordered, StreamExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,39 +59,68 @@ pub struct MutipartEtags {
 /// The other part tasks must not outlive the attempt: they would keep uploading to an aborted
 /// upload ID, hold upload permits and count their bytes a second time. So the remaining tasks
 /// are aborted when the attempt fails, and also when this is dropped by an early return.
-struct UploadPartTasks {
+pub(crate) struct UploadPartTasks {
     join_handles: FuturesUnordered<JoinHandle<Result<()>>>,
 }
 
 impl UploadPartTasks {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             join_handles: FuturesUnordered::new(),
         }
     }
 
-    fn push(&mut self, join_handle: JoinHandle<Result<()>>) {
+    pub(crate) fn push(&mut self, join_handle: JoinHandle<Result<()>>) {
         self.join_handles.push(join_handle);
     }
 
-    async fn join_all(&mut self, cancellation_token: &PipelineCancellationToken) -> Result<()> {
+    pub(crate) async fn join_all(
+        &mut self,
+        cancellation_token: &PipelineCancellationToken,
+    ) -> Result<()> {
         while let Some(join_result) = self.join_handles.next().await {
-            let result = match join_result {
-                Err(join_error) => Err(anyhow!(join_error)),
-                Ok(Err(task_error)) => Err(task_error),
-                Ok(Ok(())) if cancellation_token.is_cancelled() => {
-                    Err(anyhow!(S3syncError::Cancelled))
-                }
-                Ok(Ok(())) => Ok(()),
-            };
-
-            if result.is_err() {
-                self.abort_and_wait().await;
-                return result;
-            }
+            self.check_part_result(join_result, cancellation_token)
+                .await?;
         }
 
         Ok(())
+    }
+
+    /// Fails the attempt if a part that has already finished failed, without waiting for the
+    /// running parts.
+    ///
+    /// The parts are started one by one, as upload permits become available. Without this check
+    /// before each part is started, a failed part would be noticed only by `join_all()`, after
+    /// every remaining part of the object had been transferred for nothing.
+    pub(crate) async fn fail_if_part_failed(
+        &mut self,
+        cancellation_token: &PipelineCancellationToken,
+    ) -> Result<()> {
+        while let Some(Some(join_result)) = self.join_handles.next().now_or_never() {
+            self.check_part_result(join_result, cancellation_token)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    async fn check_part_result(
+        &mut self,
+        join_result: std::result::Result<Result<()>, task::JoinError>,
+        cancellation_token: &PipelineCancellationToken,
+    ) -> Result<()> {
+        let result = match join_result {
+            Err(join_error) => Err(anyhow!(join_error)),
+            Ok(Err(task_error)) => Err(task_error),
+            Ok(Ok(())) if cancellation_token.is_cancelled() => Err(anyhow!(S3syncError::Cancelled)),
+            Ok(Ok(())) => Ok(()),
+        };
+
+        if result.is_err() {
+            self.abort_and_wait().await;
+        }
+
+        result
     }
 
     // Waits until the aborted tasks have actually stopped, so that the caller can abort the
@@ -906,6 +936,10 @@ impl UploadManager {
                 .parallel_upload_semaphore
                 .acquire_owned()
                 .await?;
+            // The permit may have been released by a part of this object that failed.
+            upload_part_tasks
+                .fail_if_part_failed(&self.cancellation_token)
+                .await?;
             let task: JoinHandle<Result<()>> = task::spawn(async move {
                 let _permit = permit; // Keep the semaphore permit in scope
                 let range = format!("bytes={}-{}", offset, offset + chunksize - 1);
@@ -1427,6 +1461,10 @@ impl UploadManager {
                 .unwrap()
                 .parallel_upload_semaphore
                 .acquire_owned()
+                .await?;
+            // The permit may have been released by a part of this object that failed.
+            upload_part_tasks
+                .fail_if_part_failed(&self.cancellation_token)
                 .await?;
             let task: JoinHandle<Result<()>> = task::spawn(async move {
                 let _permit = permit; // Keep the semaphore permit in scope
@@ -2651,6 +2689,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upload_part_tasks_fail_if_part_failed_stops_other_parts() {
+        let mut tasks = UploadPartTasks::new();
+        let cancellation_token = crate::types::token::create_pipeline_cancellation_token();
+
+        // Nothing has been started, or nothing has finished yet.
+        assert!(tasks.fail_if_part_failed(&cancellation_token).await.is_ok());
+        let stopped = spawn_never_ending_part_task(&mut tasks);
+        assert!(tasks.fail_if_part_failed(&cancellation_token).await.is_ok());
+        assert!(!stopped.load(Ordering::SeqCst));
+
+        // A succeeded part does not fail the attempt.
+        let succeeded = task::spawn(async { Ok(()) });
+        while !succeeded.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        tasks.push(succeeded);
+        assert!(tasks.fail_if_part_failed(&cancellation_token).await.is_ok());
+        assert!(!stopped.load(Ordering::SeqCst));
+
+        let failed = task::spawn(async { Err(anyhow!("upload_part() failed.")) });
+        while !failed.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        tasks.push(failed);
+        let result = tasks.fail_if_part_failed(&cancellation_token).await;
+
+        assert_eq!(result.unwrap_err().to_string(), "upload_part() failed.");
+        assert!(stopped.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
     async fn upload_part_tasks_cancellation_stops_other_parts() {
         let mut tasks = UploadPartTasks::new();
         let stopped = spawn_never_ending_part_task(&mut tasks);
@@ -3351,6 +3420,49 @@ mod tests {
         let last_request = requests.last().unwrap();
         assert_eq!(last_request.method, "DELETE");
         assert!(last_request.target.contains("uploadId=fake-upload-id"));
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_stops_starting_parts_after_a_part_failed() {
+        init_dummy_tracing_subscriber();
+
+        const PART_SIZE: usize = 5 * 1024 * 1024;
+        const PARTS_COUNT: usize = 8;
+
+        // Every UploadPartCopy fails.
+        let fake_s3 = FakeS3::start(respond_with_failing_part_and_abort).await;
+        let config = build_fake_s3_config(
+            &fake_s3,
+            &[
+                "--server-side-copy",
+                "--multipart-threshold",
+                "5MiB",
+                "--multipart-chunksize",
+                "5MiB",
+                "--max-parallel-uploads",
+                "1",
+            ],
+        );
+        let mut upload_manager =
+            build_fake_s3_upload_manager(config, (PART_SIZE * PARTS_COUNT) as u64, None).await;
+
+        let error = upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(vec![0u8; PART_SIZE]),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{error:?}").contains("upload_parts() failed."));
+
+        // The first part failed, so the remaining parts of the object are not transferred.
+        let part_requests = fake_s3
+            .requests()
+            .iter()
+            .filter(|request| request.method == "PUT" && request.target.contains("partNumber="))
+            .count();
+        assert_eq!(part_requests, 1);
     }
 
     const MIB5: usize = 5 * 1024 * 1024;
