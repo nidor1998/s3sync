@@ -2126,10 +2126,12 @@ fn is_skipped_not_found_walkdir_error(error: &walkdir::Error, sync_with_delete: 
         return true;
     }
 
-    // A dangling symlink itself still exists.
-    error
-        .path()
-        .is_some_and(|path| path.symlink_metadata().is_ok())
+    // A dangling symlink itself still exists. Anything else at the path is a file or directory
+    // recreated after WalkDir failed on it, whose entries were not listed.
+    error.path().is_some_and(|path| {
+        path.symlink_metadata()
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    })
 }
 
 /// Decides whether a WalkDir error must fail the listing.
@@ -5428,6 +5430,22 @@ mod tests {
             assert!(!has_warning.load(Ordering::SeqCst));
             assert_eq!(receiver.len(), 1);
         }
+    }
+
+    #[test]
+    fn is_skipped_not_found_walkdir_error_recreated_directory() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("recreated");
+
+        let error = WalkDir::new(&path).into_iter().next().unwrap().unwrap_err();
+        assert!(is_skipped_not_found_walkdir_error(&error, false));
+        assert!(!is_skipped_not_found_walkdir_error(&error, true));
+
+        // The directory is recreated after WalkDir has failed on it, so its entries were not
+        // listed: with --delete, the error is not skipped.
+        std::fs::create_dir(&path).unwrap();
+        assert!(is_skipped_not_found_walkdir_error(&error, false));
+        assert!(!is_skipped_not_found_walkdir_error(&error, true));
     }
 
     #[tokio::test]
