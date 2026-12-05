@@ -39,6 +39,8 @@ pub(crate) fn max_part_size(object_parts: &[i64]) -> u64 {
 }
 
 /// Reads exactly `part_size` bytes from `file`, and passes them to `consume` piece by piece.
+///
+/// An empty part is passed to `consume` once, as an empty piece.
 pub(crate) async fn read_part<F>(
     file: &mut File,
     part_size: u64,
@@ -49,6 +51,12 @@ pub(crate) async fn read_part<F>(
 where
     F: FnMut(&[u8]),
 {
+    if part_size == 0 {
+        // A checksum may record a part only once it has been updated (e.g. CRC32C), so an empty
+        // part of a multipart object would otherwise be left out of the composite checksum.
+        consume(&[]);
+    }
+
     let mut remaining_bytes = part_size;
     while 0 < remaining_bytes {
         let read_size = remaining_bytes.min(buffer.len() as u64) as usize;
@@ -454,6 +462,28 @@ mod tests {
         .unwrap();
         assert_eq!(result, ReadPartResult::UnexpectedEof);
         assert_eq!(consumed, b"789".to_vec());
+    }
+
+    #[tokio::test]
+    async fn read_part_consumes_an_empty_part() {
+        init_dummy_tracing_subscriber();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("data");
+        std::fs::write(&path, b"").unwrap();
+        let mut file = File::open(&path).await.unwrap();
+        let cancellation_token = create_pipeline_cancellation_token();
+        let mut buffer = vec![0u8; 3];
+
+        // An empty part is still a part: a checksum must hash it, even though it has no data.
+        let mut pieces: Vec<Vec<u8>> = Vec::new();
+        let result = read_part(&mut file, 0, &mut buffer, &cancellation_token, |data| {
+            pieces.push(data.to_vec())
+        })
+        .await
+        .unwrap();
+        assert_eq!(result, ReadPartResult::Completed);
+        assert_eq!(pieces, vec![Vec::<u8>::new()]);
     }
 
     #[tokio::test]

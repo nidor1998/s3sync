@@ -682,6 +682,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn generate_checksum_from_path_crc32c_empty_multipart_part_test() {
+        init_dummy_tracing_subscriber();
+
+        // An empty object uploaded as one empty part: the composite checksum is the CRC32C of
+        // the CRC32C of no data (00000000), for 1 part.
+        const EMPTY_PART_CRC32C_COMPOSITE_BASE64_DIGEST: &str = "SGdLxw==-1";
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("empty");
+        std::fs::write(&path, b"").unwrap();
+
+        let checksum = generate_checksum_from_path(
+            &path,
+            ChecksumAlgorithm::Crc32C,
+            vec![0],
+            0,
+            false,
+            create_pipeline_cancellation_token(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(checksum, EMPTY_PART_CRC32C_COMPOSITE_BASE64_DIGEST);
+
+        let checksum = generate_checksum_from_path_for_check(
+            &path,
+            ChecksumAlgorithm::Crc32C,
+            true,
+            vec![0],
+            false,
+            create_pipeline_cancellation_token(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(checksum, EMPTY_PART_CRC32C_COMPOSITE_BASE64_DIGEST);
+    }
+
+    #[tokio::test]
     async fn generate_checksum_from_path_for_check_test() {
         init_dummy_tracing_subscriber();
 
