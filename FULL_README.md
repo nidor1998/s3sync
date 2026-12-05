@@ -533,8 +533,9 @@ Exclude filters other than `--filter-exclude-regex` will not prevent an object f
 Since this can cause data loss, test first with the `--dry-run` option.
 
 With a local source, the sync fails if a file or directory vanishes while it is listed, or if a symlink's target is not
-found (for example, a symlink to a disk that is not mounted) unless `--ignore-symlinks` is given. The objects under such
-a path may still exist in the source, so s3sync does not delete them.  
+found (for example, a symlink to a disk that is not mounted) unless `--ignore-symlinks` is given. `--ignore-symlinks`
+does not cover a source path that is itself a symlink: it is always followed, so the sync fails if its target is not
+found. The objects under such a path may still exist in the source, so s3sync does not delete them.  
 With `--filter-exclude-regex` (and without `--delete-excluded`), the sync fails only if it would delete an object under
 such a path, and it fails before deleting anything.
 
@@ -1701,8 +1702,9 @@ Dangerous:
       --delete               Delete objects that exist in the target but not in the source.
                              Exclude filters other than --filter-exclude-regex will not prevent an object from being deleted.
                              With a local source, the sync fails if a file or directory vanishes, or a symlink's target is not found
-                             (unless --ignore-symlinks), while listing. With --filter-exclude-regex (and without --delete-excluded),
-                             it fails only if it would delete an object under such a path.
+                             (unless --ignore-symlinks, which does not cover a source path that is itself a symlink), while listing.
+                             With --filter-exclude-regex (and without --delete-excluded), it fails only if it would delete an object
+                             under such a path.
                              [Warning] Since this can cause data loss, test first with the --dry-run option.
                                [env: DELETE=]
 $

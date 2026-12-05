@@ -982,8 +982,9 @@ It allows the Lua script to load unsafe standard libraries or C modules."#)]
     long_help=r#"Delete objects that exist in the target but not in the source.
 Exclude filters other than --filter-exclude-regex will not prevent an object from being deleted.
 With a local source, the sync fails if a file or directory vanishes, or a symlink's target is not found
-(unless --ignore-symlinks), while listing. With --filter-exclude-regex (and without --delete-excluded),
-it fails only if it would delete an object under such a path.
+(unless --ignore-symlinks, which does not cover a source path that is itself a symlink), while listing.
+With --filter-exclude-regex (and without --delete-excluded), it fails only if it would delete an object
+under such a path.
 [Warning] Since this can cause data loss, test first with the --dry-run option.
  "#)]
     delete: bool,
