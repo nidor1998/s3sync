@@ -328,6 +328,9 @@ on AWS-specific semantics may be unavailable or behave differently against non-A
 the other additional checksum algorithms, full-object checksums, ETag-based conditional write/delete, object
 annotation, versioning and point-in-time snapshots, and Amazon S3 Express One Zone support. Core synchronization with
 ETag (MD5 or equivalent) verification is the most likely to work as documented.
+By default, the reads of an S3 source in a multipart transfer are sent with `If-Match` of the ETag returned for the
+first chunk. With a storage that rejects `If-Match` on ranged requests with `412 Precondition Failed`, every object
+transferred with multipart is skipped on every run; use `--disable-multipart-source-if-match` for such a storage.
 
 Bug reports about S3-compatible storage are welcome and will be looked at on a best-effort basis, but they are lower
 priority than Amazon S3 issues, fixes are not guaranteed, and problems that originate in the storage service itself
