@@ -145,10 +145,16 @@ impl FakeS3 {
         for (name, value) in &response.headers {
             head.push_str(&format!("{name}: {value}\r\n"));
         }
-        head.push_str(&format!(
-            "Content-Length: {}\r\nConnection: close\r\n\r\n",
-            response.body.len()
-        ));
+        // A Content-Length of the responder is sent as it is, so that a body shorter than the
+        // Content-Length (a connection closed in the middle of the body) can be sent.
+        if !response
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        {
+            head.push_str(&format!("Content-Length: {}\r\n", response.body.len()));
+        }
+        head.push_str("Connection: close\r\n\r\n");
         let _ = stream.write_all(head.as_bytes()).await;
         let _ = stream.write_all(&response.body).await;
         let _ = stream.shutdown().await;
