@@ -11,9 +11,9 @@ Bug fix release. Using Claude Fable 5.2, we identified a number of bugs in s3syn
 
 ### Added
 
-- Added `--disable-multipart-source-if-match`. The source reads of a multipart transfer are now pinned to the ETag of
-  the first chunk (see below). Use this option for S3-compatible storages that do not support `If-Match` on ranged
-  requests, which would otherwise skip every multipart object.
+- Added `--disable-multipart-source-if-match`. The reads of an S3 source in a multipart transfer are now pinned to the
+  ETag of the first chunk (see below). Use this option for S3-compatible storages that reject `If-Match` on ranged
+  requests with `412 Precondition Failed`, which would otherwise skip every multipart object.
 
 ### Fixed
 
