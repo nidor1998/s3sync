@@ -112,6 +112,7 @@
     * [--additional-checksum-algorithm](#--additional-checksum-algorithm)
     * [--enable-additional-checksum](#--enable-additional-checksum)
     * [--disable-multipart-verify](#--disable-multipart-verify)
+    * [--disable-multipart-source-if-match](#--disable-multipart-source-if-match)
     * [-v](#-v)
     * [--aws-sdk-tracing](#--aws-sdk-tracing)
     * [--auto-complete-shell](#--auto-complete-shell)
@@ -559,6 +560,9 @@ occur.
 If precondition fails, s3sync skips the object and outputs a warning message.  
 If you want to treat it as an error, you can use `--warn-as-error` option.
 
+Independently of these options, the source reads of a multipart transfer are pinned to the ETag of the first chunk by
+default. See [--disable-multipart-source-if-match](#--disable-multipart-source-if-match).
+
 It is a challenging topic to understand, please refer
 to [AWS document](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-requests.html)
 
@@ -944,6 +948,9 @@ metadata, tagging, etc.
 Note: `PreprocessCallback(--preprocess-callback-lua-script/UserDefinedPreprocessCallback)` is called just before
 transferring the object to S3. So dry-run does not call this callback.
 
+Note: With `--point-in-time`, the filters apply to the version that existed at the point in time. If that version (or
+delete marker) is filtered out, the key is skipped; an older version is never used instead.
+
 ### Incremental transfer detail
 
 s3sync transfers only modified objects. It checks the `LastModified` timestamp.
@@ -1268,6 +1275,21 @@ But if source S3-compatible storage does not support additional checksum, s3sync
 checksum.  
 In this case, you can disable the verification with this option, while keeping the additional checksum in the target
 object.
+
+### --disable-multipart-source-if-match
+
+A multipart transfer reads the source object in parts. By default, the ranged `GetObject` requests for parts 2..N (and
+the `UploadPartCopy` requests with `--server-side-copy`) are sent with `If-Match` (`x-amz-copy-source-if-match`) of the
+ETag returned for the first chunk. If the source object is overwritten during the transfer, these requests fail with
+`412 Precondition Failed`, so the target object is never spliced from the old and the new object. The object is
+skipped with a warning and synced on the next run. If you want to treat it as an error, you can use `--warn-as-error`
+option.  
+This also applies to multipart downloads to local storage. With `--copy-source-if-match`, the part copies are pinned to
+the listed ETag instead.
+
+Some S3-compatible storages do not support `If-Match` on ranged requests (for example, storages that return weak
+ETags). With such a storage, every object transferred with multipart is skipped on every run. In this case, you can
+disable the pinning with this option.
 
 ### -v
 
@@ -1666,9 +1688,10 @@ Advanced:
           By default, the ranged GetObject requests for parts 2..N (and the UploadPartCopy requests with
           --server-side-copy) are sent with If-Match (x-amz-copy-source-if-match) of the first chunk's ETag, so
           an object overwritten during the transfer is not spliced from two objects.
-          Use this option for S3-compatible storages that do not support If-Match on ranged requests.
-          
-          [env: DISABLE_MULTIPART_SOURCE_IF_MATCH=]
+          A 412 (Precondition Failed) to these requests is treated as a modification of the source object, and
+          the object is skipped with a warning. Use this option for S3-compatible storages that do not support
+          If-Match on ranged requests (for example, storages that return weak ETags); otherwise, every object
+          transferred with multipart is skipped on every run. [env: DISABLE_MULTIPART_SOURCE_IF_MATCH=]
       --if-none-match
           Uploads the object only if the object key name does not already exist in the specified bucket.
           This is for like an optimistic lock. [env: IF_NONE_MATCH=]
@@ -1764,6 +1787,9 @@ on AWS-specific semantics may be unavailable or behave differently against non-A
 the other additional checksum algorithms, full-object checksums, ETag-based conditional write/delete, object
 annotation, versioning and point-in-time snapshots, and Amazon S3 Express One Zone support. Core synchronization with
 ETag (MD5 or equivalent) verification is the most likely to work as documented.
+By default, the source reads of a multipart transfer are sent with `If-Match` of the ETag returned for the first chunk.
+With a storage that does not support `If-Match` on ranged requests, every object transferred with multipart is skipped
+on every run; use `--disable-multipart-source-if-match` for such a storage.
 
 Bug reports about S3-compatible storage are welcome and will be looked at on a best-effort basis, but they are lower
 priority than Amazon S3 issues, fixes are not guaranteed, and problems that originate in the storage service itself

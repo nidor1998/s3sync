@@ -5,6 +5,131 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.65.0] - 2026-12-06
+
+Bug fix release. Using Claude Fable 5.2, we identified a number of bugs in s3sync and fixed all of the major ones.
+
+### Added
+
+- Added `--disable-multipart-source-if-match`. The source reads of a multipart transfer are now pinned to the ETag of
+  the first chunk (see below). Use this option for S3-compatible storages that do not support `If-Match` on ranged
+  requests, which would otherwise skip every multipart object.
+
+### Fixed
+
+- Fixed `--delete` deleting target objects that still existed in the S3 source after the source listing had failed.
+  The deletion stage could start before the listing error was recorded, with an incomplete list of source keys. It
+  is now never started after a failed source listing.
+- Fixed `--delete` deleting target objects that still existed in a local source when a file or directory vanished
+  while it was listed (e.g. a directory renamed during the sync), or when a symlink's target was not found (e.g. a
+  symlink to a disk that is not mounted). The files under such a path were missing from the listing with no warning,
+  so their objects were deleted. With `--delete`, the sync now fails in these cases and nothing is deleted.
+    - With `--filter-exclude-regex` (and without `--delete-excluded`), the sync fails only if it would delete an
+      object under such a path, and it fails before deleting anything.
+    - `--ignore-symlinks` does not cover a source path that is itself a symlink: it is always followed, so the sync
+      fails if its target is not found.
+    - Without `--delete`, a vanished file or directory and a dangling symlink are still skipped silently.
+    - A socket, FIFO or device file in the source is now skipped with a warning instead of a debug log, because the
+      object at its key is deleted from the target with `--delete`.
+- Fixed `--delete` removing files that had just been synced from S3 to local storage, and the next run downloading
+  them again, when the S3 source prefix had no trailing slash (e.g. `s3://bucket/dir`), when a key contained repeated
+  slashes (e.g. `dir//file`), or, on Windows, when a key contained a backslash. The S3 keys did not match the keys the
+  local target lists. Two S3 keys that are stored in the same local file are now reported with a warning.
+- Fixed an object that was overwritten during a multipart transfer being spliced from the old and the new object.
+  The ranged `GetObject` requests for parts 2..N (and the `UploadPartCopy` requests with `--server-side-copy`) are
+  now sent with `If-Match` (`x-amz-copy-source-if-match`) of the first chunk's ETag. If the object has been modified,
+  it is skipped with a warning and synced on the next run. This also applies to multipart downloads to local storage.
+- Fixed a source object that was overwritten after it was listed being synced as a success with the wrong content.
+  A larger single-part object was truncated to the listed size, and the complete length of a ranged `GetObject` was
+  not checked. The size of the downloaded object is now compared with the listed size. If it differs, the object is
+  skipped with a warning (an error with `--warn-as-error`) and synced on the next run. A source object that shrank
+  during a ranged transfer is now skipped in the same way instead of failing the sync.
+- Fixed `--point-in-time` applying the filters (size, mtime, regex, Lua and user-defined filters) to every listed
+  version before choosing the version at the point in time. A filter could drop the version that existed at that
+  time, so that an older version was restored instead, or drop a delete marker, so that a deleted object was
+  restored. The filters now apply to the version at the point in time, and the key is skipped if it is filtered out.
+- Fixed `--point-in-time` being accepted with `--sync-latest-tagging` or `--sync-latest-object-annotations`. The
+  latest tagging and annotations were copied instead of the ones at the point in time, and the object at the point
+  in time could be skipped. These combinations are now rejected with an argument error.
+- Fixed a sync with `--enable-versioning` or `--point-in-time` failing when a source version was removed after the
+  listing (e.g. by a lifecycle rule). Such a version is now skipped with a warning, like a removed object.
+- Fixed every object being copied again on every run with `--check-etag` and `--sync-latest-tagging` or
+  `--sync-latest-object-annotations`.
+- Fixed an object being skipped when its additional checksums matched but its sizes differed. Objects of different
+  sizes cannot have the same content, so the object is now synced with a warning, and with `--report-sync-status` it
+  is reported as a checksum mismatch.
+- Fixed a panic ("ETags are same but sizes are different.") when the ETags of an object matched but its sizes
+  differed, e.g. with an S3-compatible storage or an object overwritten during the sync. The object is now synced
+  with a warning, and with `--report-sync-status` it is reported as an ETag mismatch.
+- Fixed a newer source object being skipped on every run with `--check-mtime-and-additional-checksum` when either
+  side had no additional checksum, and with `--check-mtime-and-etag` when the ETags could not be compared (e.g. an
+  object encrypted with SSE-KMS). The object is now synced if the source is newer than the target, with the existing
+  warning. `--check-additional-checksum` and `--check-etag` still skip such an object with a warning.
+- Fixed `--report-sync-status` with `--check-size` producing an empty report and a successful exit even when objects
+  differed, and with `--check-mtime-and-additional-checksum` reporting the ETag instead of the checksum. These
+  combinations are now rejected with an argument error.
+- Fixed the final checksum of an S3 source object being read with the target's `--additional-checksum-algorithm`
+  instead of the source object's algorithm. An object with a full object checksum failed to sync with "failed to get
+  object attributes information" (e.g. with a local target), and a ranged transfer reported a false checksum mismatch
+  when the algorithms differed. An S3 target now verifies the checksum only when it uses the same algorithm;
+  otherwise, the verification is skipped with a warning.
+- Fixed the "additional checksum algorithm is different from the target storage" warning being reported for every
+  object of an S3 source with `--enable-additional-checksum` (or an Express One Zone source) when the S3 target had no
+  `--additional-checksum-algorithm`. The target calculates no additional checksum then, so there is nothing to verify.
+- Fixed a whole object being read into memory to calculate the ETag or additional checksum of a local file when the
+  object had a full object checksum, or was a single-part object verified with `--auto-chunksize`. A large download
+  could exhaust the memory. Local files are now hashed through a buffer of at most 8MiB.
+- Fixed a multipart upload of an object that needs more than 10,000 parts uploading 10,000 parts and then failing,
+  on every retry. It now fails before the upload starts, with an error that states the smallest
+  `--multipart-chunksize` that fits. With `--auto-chunksize`, the parts of the source object are used, so this check
+  does not apply.
+- Fixed the remaining parts of a multipart transfer still being started, and transferred for nothing, after a part
+  had failed. The failure was noticed only once every part had been started. No new part is started after a part
+  has failed. This also applies to multipart downloads to local storage.
+- Fixed a panic with `--auto-chunksize` for a single-part object of 5MiB or more with an additional checksum when its
+  final checksum was unknown (e.g. the `HeadObject` for it failed).
+- Fixed a panic when an S3-compatible storage omitted `IsTruncated` from a `ListObjectsV2`, `ListObjectVersions` or
+  `GetObjectAttributes` response. Also, an empty later page of object parts no longer discards the parts already
+  collected, and a list of parts shorter than the part count of the object is now an error instead of producing a
+  wrong checksum or chunk layout.
+- Fixed `--max-delete N` deleting only N-1 objects (and `--max-delete 1` deleting nothing). It now allows N deletions.
+- Fixed `--metadata` being silently ignored with a local target. It is now rejected with an argument error, like the
+  other metadata options.
+- Fixed every file downloaded to local storage being created with mode `0600` regardless of the umask, and an
+  overwritten file's mode being reset to `0600` (Unix).
+    - A new file now gets the mode that a new file in its directory gets (from the umask or a default ACL).
+    - An overwritten file keeps its permission bits (without setuid, setgid and sticky) and its group. If the group
+      cannot be kept, the group bits are restricted to the file's "other" bits. An ACL is not copied.
+    - If the final mode cannot be applied (e.g. on a FUSE, SMB/CIFS or vfat mount that rejects `chmod`), the file is
+      kept with mode `0600` and a warning is logged, instead of the download failing.
+- Fixed a named pipe (FIFO) in the local source, or at a local target path, hanging the sync. Special files such as
+  FIFOs and sockets are now skipped as non-regular files without being opened.
+- Fixed a panic, or a key silently left unsynced, when the local target path for a key that does not end in `/` was a
+  directory. The key now fails with an error.
+- Fixed a panic when a local file name was not valid UTF-8. Such a file cannot have an S3 key, so it is now skipped
+  with a warning (an error with `--warn-as-error`, or with `--delete` in a local source). With
+  `--max-parallel-listings`, a directory with such a name was skipped silently with every file under it.
+- Fixed a panic in a local target for an S3 key that consists only of slashes (e.g. `/`).
+- Fixed a panic when a local file was removed while it was being listed.
+- Fixed a local file whose metadata or ETag could not be read failing the whole listing without a warning. It is now
+  skipped with a warning, and the sync fails only with `--warn-as-error` or with `--delete` in a local source.
+- Fixed a panic in a Lua event callback when the Lua VM ran out of memory (`--lua-vm-memory-limit`). A warning is
+  logged instead.
+- Fixed a Lua preprocess callback that returned a wrongly typed `upload_metadata` field (e.g. `cache_control = true`)
+  silently clearing that field. The upload of the object now fails with a preprocess error.
+- Fixed `--lua-callback-timeout-milliseconds` not applying to the top level of a Lua script, so a long or endless
+  loop there hung the startup.
+- Fixed `--lua-vm-memory-limit` values above 5GiB passing the argument check and then failing.
+
+### Changed
+
+- With `--delete`, a local target directory or file that cannot be read is skipped with a warning again (an error
+  with `--warn-as-error`), as before 1.64.1. Only the source listing decides what is deleted, so a read failure is
+  an error with `--delete` only in a local source.
+- Added the `libc` crate as a direct dependency on Unix.
+- aws-sdk-s3 `v1.161.0 -> v1.163.0`
+- Updated other dependencies
+
 ## [1.64.1] - 2026-11-28
 
 Bug fix release.
