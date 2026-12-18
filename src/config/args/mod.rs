@@ -241,7 +241,7 @@ pub struct CLIArgs {
     target: String,
 
     /// A simulation mode. No actions will be performed.
-    #[arg(long, env, default_value_t = DEFAULT_DRY_RUN, help_heading = "General")]
+    #[arg(long, default_value_t = DEFAULT_DRY_RUN, help_heading = "General")]
     dry_run: bool,
 
     /// Don't show the progress bar.
@@ -547,28 +547,27 @@ It takes extra HEAD requests(1 API call per part)."#)]
     auto_chunksize: bool,
 
     /// Cache-Control HTTP header to set on the target object
-    #[arg(long, env, help_heading = "Metadata/Headers")]
+    #[arg(long, help_heading = "Metadata/Headers")]
     cache_control: Option<String>,
 
     /// Content-Disposition HTTP header to set on the target object
-    #[arg(long, env, help_heading = "Metadata/Headers")]
+    #[arg(long, help_heading = "Metadata/Headers")]
     content_disposition: Option<String>,
 
     /// Content-Encoding HTTP header to set on the target object
-    #[arg(long, env, help_heading = "Metadata/Headers")]
+    #[arg(long, help_heading = "Metadata/Headers")]
     content_encoding: Option<String>,
 
     /// Content-Language HTTP header to set on the target object
-    #[arg(long, env, help_heading = "Metadata/Headers")]
+    #[arg(long, help_heading = "Metadata/Headers")]
     content_language: Option<String>,
 
     /// Content-Type HTTP header to set on the target object
-    #[arg(long, env, help_heading = "Metadata/Headers")]
+    #[arg(long, help_heading = "Metadata/Headers")]
     content_type: Option<String>,
 
     #[arg(
         long,
-        env,
         value_parser = parse_expires,
         help_heading = "Metadata/Headers",
         long_help = r#"Expires HTTP header to set on the target object(RFC3339 datetime)
@@ -576,7 +575,7 @@ Example: 2023-02-19T12:00:00Z"#
     )]
     expires: Option<OffsetDateTime>,
 
-    #[arg(long, env, value_parser = metadata::check_metadata, help_heading = "Metadata/Headers", long_help=r#"Metadata to set on the target object
+    #[arg(long, value_parser = metadata::check_metadata, help_heading = "Metadata/Headers", long_help=r#"Metadata to set on the target object
 Example: key1=value1,key2=value2"#)]
     metadata: Option<String>,
 
@@ -594,7 +593,7 @@ System metadata: content-disposition, content-encoding, content-language, conten
     #[arg(long, env, default_value_t =  DEFAULT_NO_SYNC_USER_DEFINED_METADATA, help_heading = "Metadata/Headers")]
     no_sync_user_defined_metadata: bool,
 
-    #[arg(long, env, conflicts_with_all = ["disable_tagging", "sync_latest_tagging"], value_parser = tagging::parse_tagging, help_heading = "Tagging",
+    #[arg(long, conflicts_with_all = ["disable_tagging", "sync_latest_tagging"], value_parser = tagging::parse_tagging, help_heading = "Tagging",
     long_help=r#"Tagging to set on the target object.
 Key/value must be encoded as UTF-8 then URLEncoded URL query parameters without tag name duplicates.
 
@@ -646,7 +645,7 @@ Example: 2025-07-16T12:00:00Z"#
     point_in_time: Option<OffsetDateTime>,
 
     /// Server-side encryption. Valid choices: AES256 | aws:kms | aws:kms:dsse
-    #[arg(long, env, value_parser = sse::parse_sse, help_heading = "Encryption")]
+    #[arg(long, value_parser = sse::parse_sse, help_heading = "Encryption")]
     sse: Option<String>,
 
     /// SSE KMS ID key
@@ -847,7 +846,7 @@ The default has no timeout."#
 It reduces the possibility of race condition issue"#)]
     head_each_target: bool,
 
-    #[arg(long, env, value_parser = canned_acl::parse_canned_acl, help_heading = "Advanced",
+    #[arg(long, value_parser = canned_acl::parse_canned_acl, help_heading = "Advanced",
     long_help=r#"ACL for the objects
 Valid choices: private | public-read | public-read-write | authenticated-read | aws-exec-read |
                bucket-owner-read | bucket-owner-full-control"#)]
@@ -893,7 +892,7 @@ Valid choices: bash, fish, zsh, powershell, elvish."#)]
 "#)]
     delete_excluded: bool,
 
-    #[arg(long, env, conflicts_with_all = ["enable_versioning", "point_in_time"], default_value_t = DEFAULT_IF_MATCH, help_heading = "Advanced", long_help=r#"Add an If-Match header for PutObject/CopyObject/CompleteMultipartUpload/DeleteObject requests.
+    #[arg(long, conflicts_with_all = ["enable_versioning", "point_in_time"], default_value_t = DEFAULT_IF_MATCH, help_heading = "Advanced", long_help=r#"Add an If-Match header for PutObject/CopyObject/CompleteMultipartUpload/DeleteObject requests.
 This is for like an optimistic lock."#)]
     if_match: bool,
 
@@ -912,7 +911,7 @@ If-Match on ranged requests (for example, storages that return weak ETags); othe
 transferred with multipart is skipped on every run."#)]
     disable_multipart_source_if_match: bool,
 
-    #[arg(long, env, conflicts_with_all = ["enable_versioning", "point_in_time", "if_match"], default_value_t = DEFAULT_IF_NONE_MATCH, help_heading = "Advanced", long_help=r#"Uploads the object only if the object key name does not already exist in the specified bucket.
+    #[arg(long, conflicts_with_all = ["enable_versioning", "point_in_time", "if_match"], default_value_t = DEFAULT_IF_NONE_MATCH, help_heading = "Advanced", long_help=r#"Uploads the object only if the object key name does not already exist in the specified bucket.
 This is for like an optimistic lock."#)]
     if_none_match: bool,
 
@@ -979,7 +978,7 @@ If the timeout is exceeded, the callback will be terminated with an error."#)]
 It allows the Lua script to load unsafe standard libraries or C modules."#)]
     allow_lua_unsafe_vm: bool,
 
-    #[arg(long, env, conflicts_with_all = ["enable_versioning", "sync_latest_tagging", "sync_latest_object_annotations"], default_value_t = DEFAULT_SYNC_WITH_DELETE, help_heading = "Dangerous",
+    #[arg(long, conflicts_with_all = ["enable_versioning", "sync_latest_tagging", "sync_latest_object_annotations"], default_value_t = DEFAULT_SYNC_WITH_DELETE, help_heading = "Dangerous",
     long_help=r#"Delete objects that exist in the target but not in the source.
 Exclude filters other than --filter-exclude-regex will not prevent an object from being deleted.
 With a local source, the sync fails if a file or directory vanishes, or a symlink's target is not found
