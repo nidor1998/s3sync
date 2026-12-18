@@ -409,8 +409,12 @@ s3sync /path/to/local s3://bucket-base-name--apne1-az4--x-s3/
 s3sync /path/to/local s3://access-point-name--apne1-az4--xa-s3/
 ```
 
-Note: For an access point for directory buckets, specify the access point name (e.g.
-`access-point-name--apne1-az4--xa-s3`), not its ARN.
+An access point for directory buckets can also be specified by its ARN. s3sync uses only the access point name of
+the ARN, so specify the region as usual (e.g. `--target-region`).
+
+```bash
+s3sync /path/to/local s3://arn:aws:s3express:ap-northeast-1:000000000000:accesspoint/access-point-name--apne1-az4--xa-s3/
+```
 
 ### Object Annotation support
 

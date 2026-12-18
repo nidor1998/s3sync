@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   verification (CRC64NVME) is used by default, the `Content-MD5` header is not sent, parallel listing is disabled by
   default, and the options that S3 Express One Zone does not support (e.g. `--enable-versioning`, `--check-etag`)
   are rejected. Previously, such an access point was handled as a general purpose bucket.
+  The access point can also be specified by its ARN
+  (e.g. `s3://arn:aws:s3express:ap-northeast-1:000000000000:accesspoint/my-access-point--apne1-az4--xa-s3`).
+  Only the access point name of the ARN is used; the region is taken from the usual configuration.
 
 ### Changed
 
