@@ -1344,7 +1344,7 @@ Options:
   -V, --version     Print version
 
 General:
-      --dry-run           A simulation mode. No actions will be performed [env: DRY_RUN=]
+      --dry-run           A simulation mode. No actions will be performed
       --show-no-progress  Don't show the progress bar [env: SHOW_NO_PROGRESS=]
       --server-side-copy  Use server-side copy. This option is only available both source and target are S3 storage.
                           It cannot work with between different object storages or regions. [env: SERVER_SIDE_COPY=]
@@ -1532,21 +1532,21 @@ Multipart Settings:
 
 Metadata/Headers:
       --cache-control <CACHE_CONTROL>
-          Cache-Control HTTP header to set on the target object [env: CACHE_CONTROL=]
+          Cache-Control HTTP header to set on the target object
       --content-disposition <CONTENT_DISPOSITION>
-          Content-Disposition HTTP header to set on the target object [env: CONTENT_DISPOSITION=]
+          Content-Disposition HTTP header to set on the target object
       --content-encoding <CONTENT_ENCODING>
-          Content-Encoding HTTP header to set on the target object [env: CONTENT_ENCODING=]
+          Content-Encoding HTTP header to set on the target object
       --content-language <CONTENT_LANGUAGE>
-          Content-Language HTTP header to set on the target object [env: CONTENT_LANGUAGE=]
+          Content-Language HTTP header to set on the target object
       --content-type <CONTENT_TYPE>
-          Content-Type HTTP header to set on the target object [env: CONTENT_TYPE=]
+          Content-Type HTTP header to set on the target object
       --expires <EXPIRES>
           Expires HTTP header to set on the target object(RFC3339 datetime)
-          Example: 2023-02-19T12:00:00Z [env: EXPIRES=]
+          Example: 2023-02-19T12:00:00Z
       --metadata <METADATA>
           Metadata to set on the target object
-          Example: key1=value1,key2=value2 [env: METADATA=]
+          Example: key1=value1,key2=value2
       --website-redirect <WEBSITE_REDIRECT>
           x-amz-website-redirect-location header to set on the target object [env: WEBSITE_REDIRECT=]
       --no-sync-system-metadata
@@ -1560,7 +1560,7 @@ Tagging:
       --tagging <TAGGING>    Tagging to set on the target object.
                              Key/value must be encoded as UTF-8 then URLEncoded URL query parameters without tag name duplicates.
 
-                             Example: key1=value1&key2=value2 [env: TAGGING=]
+                             Example: key1=value1&key2=value2
       --disable-tagging      Do not copy tagging [env: DISABLE_TAGGING=]
       --sync-latest-tagging  Copy the latest tagging from the source if necessary.
                              If this option is enabled, the --remove-modified-filter and
@@ -1585,7 +1585,7 @@ Versioning:
 
 Encryption:
       --sse <SSE>
-          Server-side encryption. Valid choices: AES256 | aws:kms | aws:kms:dsse [env: SSE=]
+          Server-side encryption. Valid choices: AES256 | aws:kms | aws:kms:dsse
       --sse-kms-key-id <SSE_KMS_KEY_ID>
           SSE KMS ID key [env: SSE_KMS_KEY_ID=]
       --source-sse-c <SOURCE_SSE_C>
@@ -1657,7 +1657,7 @@ Advanced:
       --acl <ACL>
           ACL for the objects
           Valid choices: private | public-read | public-read-write | authenticated-read | aws-exec-read |
-                         bucket-owner-read | bucket-owner-full-control [env: ACL=]
+                         bucket-owner-read | bucket-owner-full-control
       --no-guess-mime-type
           Do not try to guess the mime type of local file [env: NO_GUESS_MIME_TYPE=]
       --max-keys <MAX_KEYS>
@@ -1682,7 +1682,7 @@ Advanced:
            [env: DELETE_EXCLUDED=]
       --if-match
           Add an If-Match header for PutObject/CopyObject/CompleteMultipartUpload/DeleteObject requests.
-          This is for like an optimistic lock. [env: IF_MATCH=]
+          This is for like an optimistic lock.
       --copy-source-if-match
           Add an x-amz-copy-source-if-match header for CopyObject/UploadPartCopy requests.
           This is for like an optimistic lock. [env: COPY_SOURCE_IF_MATCH=]
@@ -1697,7 +1697,7 @@ Advanced:
           transferred with multipart is skipped on every run. [env: DISABLE_MULTIPART_SOURCE_IF_MATCH=]
       --if-none-match
           Uploads the object only if the object key name does not already exist in the specified bucket.
-          This is for like an optimistic lock. [env: IF_NONE_MATCH=]
+          This is for like an optimistic lock.
       --max-delete <MAX_DELETE>
           Don't delete more than a specified number of objects [env: MAX_DELETE=]
       --ignore-glacier-warnings
@@ -1732,7 +1732,6 @@ Dangerous:
                              With --filter-exclude-regex (and without --delete-excluded), it fails only if it would delete an object
                              under such a path.
                              [Warning] Since this can cause data loss, test first with the --dry-run option.
-                               [env: DELETE=]
 $
 ```
 

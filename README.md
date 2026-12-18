@@ -238,7 +238,9 @@ correctly.
     - Explicit exit code  
       `0` for success, `1` for error, `2` for invalid arguments, `3` for warnings(e.g., ETag mismatch), `130` for
       interruption by Ctrl-C (SIGINT), `101` for abnormal termination (e.g., Rust panic, it's a bug of s3sync)
-    - Supports all options via environment variables
+    - Supports most options via environment variables  
+      Options whose names are too generic (e.g., `--delete`, `--dry-run`, `--content-type`) are not read from
+      environment variables, to avoid conflicts with variables set for other purposes.
 
 - Multiple platforms support  
   On Linux(x86_64, aarch64), macOS(aarch64, x86_64) and Windows(x86_64, aarch64) are fully tested and supported.  
