@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- [Breaking change] The following options are no longer read from environment variables. Their variable names are
+  too generic: a shell, a CI system or another tool may set them for an unrelated purpose, which could silently
+  change what s3sync does (e.g. `DELETE=true` enabled `--delete`). Set these options on the command line instead.
+    - `--dry-run` (`DRY_RUN`), `--delete` (`DELETE`), `--if-match` (`IF_MATCH`), `--if-none-match` (`IF_NONE_MATCH`)
+    - `--content-type` (`CONTENT_TYPE`), `--content-encoding` (`CONTENT_ENCODING`), `--content-language`
+      (`CONTENT_LANGUAGE`), `--content-disposition` (`CONTENT_DISPOSITION`), `--cache-control` (`CACHE_CONTROL`),
+      `--expires` (`EXPIRES`)
+    - `--metadata` (`METADATA`), `--tagging` (`TAGGING`), `--acl` (`ACL`), `--sse` (`SSE`)
+
+  All other options are still read from their environment variables.
+
 ## [1.65.0] - 2026-12-06
 
 Bug fix release. Using Claude Fable 5.2, we identified a number of bugs in s3sync and fixed all of the major ones.
