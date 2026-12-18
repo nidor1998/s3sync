@@ -401,6 +401,17 @@ s3sync gathers all objects in the target bucket at first step (not concurrently)
 In S3 Express One Zone, ETag is not MD5. So, s3sync uses additional checksum algorithm for verification by default(
 CRC64NVME).
 
+s3sync handles a bucket as S3 Express One Zone when its name ends with `--x-s3` (directory bucket) or `--xa-s3`
+([access point for directory buckets](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-points-directory-buckets.html)).
+
+```bash
+s3sync /path/to/local s3://bucket-base-name--apne1-az4--x-s3/
+s3sync /path/to/local s3://access-point-name--apne1-az4--xa-s3/
+```
+
+Note: For an access point for directory buckets, specify the access point name (e.g.
+`access-point-name--apne1-az4--xa-s3`), not its ARN.
+
 ### Object Annotation support
 
 For S3-to-S3 transfers, s3sync can sync objects along with their object annotations.  
@@ -787,6 +798,9 @@ Access Point alias is also supported.
 ```bash
 s3sync /path/to/local s3://arn:aws:s3:000000000000:accesspoint/xxxxxxxxxxxxx/
 ```
+
+Access points for directory buckets are also supported.
+See [Amazon S3 Express One Zone support](#Amazon-S3-Express-One-Zone-support).
 
 ### Dry run mode
 
