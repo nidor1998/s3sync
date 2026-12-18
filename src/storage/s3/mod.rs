@@ -55,6 +55,7 @@ use crate::types::{
 };
 
 const EXPRESS_ONEZONE_STORAGE_SUFFIX: &str = "--x-s3";
+const EXPRESS_ONEZONE_ACCESS_POINT_SUFFIX: &str = "--xa-s3";
 
 mod client_builder;
 #[cfg(test)]
@@ -1830,6 +1831,7 @@ fn is_range_not_satisfiable<E>(e: &SdkError<E, HttpResponse>) -> bool {
 
 fn is_express_onezone_storage(bucket: &str) -> bool {
     bucket.ends_with(EXPRESS_ONEZONE_STORAGE_SUFFIX)
+        || bucket.ends_with(EXPRESS_ONEZONE_ACCESS_POINT_SUFFIX)
 }
 
 // The object has been modified since the ETag was taken (412 to a request with If-Match). The
@@ -1889,6 +1891,7 @@ mod tests {
         init_dummy_tracing_subscriber();
 
         assert!(is_express_onezone_storage("bucket--x-s3"));
+        assert!(is_express_onezone_storage("bucket--xa-s3"));
 
         assert!(!is_express_onezone_storage("bucket-x-s3"));
         assert!(!is_express_onezone_storage("bucket--x-s3s"));
