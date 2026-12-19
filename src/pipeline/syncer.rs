@@ -4762,7 +4762,7 @@ mod tests {
             checksum
         );
 
-        // Without a target algorithm, there is no target checksum to compare with.
+        // Without a target algorithm, default checksum algorithm is used for verification.
         let config = build_checksum_test_config(&[
             "--enable-additional-checksum",
             "s3://source-bucket",
@@ -4772,11 +4772,11 @@ mod tests {
         assert_eq!(
             syncer
                 .source_checksum_to_verify(checksum.clone(), Some(&[ChecksumAlgorithm::Crc64Nvme])),
-            None
+            Some("ZfX5vT9m/o8=".to_string())
         );
         assert_eq!(
             syncer.source_checksum_to_verify(checksum.clone(), None),
-            None
+            Some("ZfX5vT9m/o8=".to_string())
         );
 
         // A local target verifies the file with the source algorithm.

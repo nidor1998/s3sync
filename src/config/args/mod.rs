@@ -71,6 +71,7 @@ const DEFAULT_DISABLE_TAGGING: bool = false;
 const DEFAULT_SYNC_LATEST_TAGGING: bool = false;
 const DEFAULT_NO_GUESS_MIME_TYPE: bool = false;
 const DEFAULT_SERVER_SIDE_COPY: bool = false;
+const DEFAULT_DISABLE_CHECKSUM: bool = false;
 const DEFAULT_DISABLE_MULTIPART_VERIFY: bool = false;
 const DEFAULT_DISABLE_ETAG_VERIFY: bool = false;
 const DEFAULT_DISABLE_ADDITIONAL_CHECKSUM_VERIFY: bool = false;
@@ -483,6 +484,10 @@ This option cannot be used with SHA1/SHA256/SHA512/MD5/XXHASH128/XXHASH3/XXHASH6
     /// Enable additional checksum for download
     #[arg(long, env, default_value_t = DEFAULT_ENABLE_ADDITIONAL_CHECKSUM, help_heading = "Verification")]
     enable_additional_checksum: bool,
+
+    /// Disable default additional checksum(CRC64NVME), this option automatically enabled when source-endpoint-url or target-endpoint-url is specified.
+    #[arg(long, env, default_value_t = DEFAULT_DISABLE_CHECKSUM, help_heading = "Verification")]
+    disable_default_checksum: bool,
 
     /// Disable multipart upload verification with ETag/additional checksum.
     #[arg(long, env, default_value_t = DEFAULT_DISABLE_MULTIPART_VERIFY, help_heading = "Verification")]
@@ -2032,25 +2037,60 @@ impl TryFrom<CLIArgs> for Config {
             value.full_object_checksum
         };
 
+        let mut enable_default_checksum = true;
+
         if let StoragePath::S3 { bucket, .. } = storage_path::parse_storage_path(&value.source) {
-            if is_express_onezone_storage(&bucket)
-                && !value.disable_express_one_zone_additional_checksum
-            {
-                checksum_mode = Some(ChecksumMode::Enabled);
+            if is_express_onezone_storage(&bucket) {
+                if !value.disable_express_one_zone_additional_checksum {
+                    checksum_mode = Some(ChecksumMode::Enabled);
+                }
+            } else {
+                if value.source_endpoint_url.is_some()
+                    || value.target_endpoint_url.is_some()
+                    || value.disable_default_checksum
+                {
+                    enable_default_checksum = false;
+                } else {
+                    if value.disable_default_checksum {
+                        checksum_mode = value
+                            .enable_additional_checksum
+                            .then_some(ChecksumMode::Enabled);
+                    } else {
+                        checksum_mode = Some(ChecksumMode::Enabled);
+                    }
+                }
             }
         }
 
         let mut request_checksum_calculation = RequestChecksumCalculation::WhenRequired;
         if let StoragePath::S3 { bucket, .. } = storage_path::parse_storage_path(&value.target) {
-            if is_express_onezone_storage(&bucket)
-                && additional_checksum_algorithm.is_none()
-                && !value.disable_express_one_zone_additional_checksum
-            {
-                additional_checksum_algorithm = Some(ChecksumAlgorithm::Crc64Nvme);
-                full_object_checksum = true;
-                request_checksum_calculation = RequestChecksumCalculation::WhenSupported;
-            } else if additional_checksum_algorithm.is_some() {
-                request_checksum_calculation = RequestChecksumCalculation::WhenSupported;
+            if is_express_onezone_storage(&bucket) {
+                if additional_checksum_algorithm.is_none()
+                    && !value.disable_express_one_zone_additional_checksum
+                {
+                    additional_checksum_algorithm = Some(ChecksumAlgorithm::Crc64Nvme);
+                    full_object_checksum = true;
+                }
+                if additional_checksum_algorithm.is_some() {
+                    request_checksum_calculation = RequestChecksumCalculation::WhenSupported;
+                }
+            } else {
+                if additional_checksum_algorithm.is_some() {
+                    request_checksum_calculation = RequestChecksumCalculation::WhenSupported;
+                }
+
+                if value.source_endpoint_url.is_some()
+                    || value.target_endpoint_url.is_some()
+                    || value.disable_default_checksum
+                {
+                    enable_default_checksum = false;
+                } else {
+                    if additional_checksum_algorithm.is_none() {
+                        additional_checksum_algorithm = Some(ChecksumAlgorithm::Crc64Nvme);
+                        full_object_checksum = true;
+                        request_checksum_calculation = RequestChecksumCalculation::WhenSupported;
+                    }
+                }
             }
         }
 
@@ -2357,6 +2397,7 @@ impl TryFrom<CLIArgs> for Config {
             enable_sync_object_annotations: value.enable_sync_object_annotations,
             sync_latest_object_annotations: value.sync_latest_object_annotations,
             disable_check_annotation_etag: value.disable_check_annotation_etag,
+            enable_default_checksum,
         })
     }
 }

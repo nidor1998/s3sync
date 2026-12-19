@@ -110,6 +110,7 @@ pub struct Config {
     pub enable_sync_object_annotations: bool,
     pub sync_latest_object_annotations: bool,
     pub disable_check_annotation_etag: bool,
+    pub enable_default_checksum: bool,
 }
 
 impl Config {

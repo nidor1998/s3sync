@@ -1,0 +1,310 @@
+#[cfg(test)]
+mod tests {
+    use crate::config::args::*;
+
+    #[test]
+    fn with_default_value_local_to_s3() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--target-profile",
+            "target_profile",
+            "./test_data/source/",
+            "s3://target-bucket/target_key",
+        ];
+
+        let config = build_config_from_args(args).unwrap();
+
+        assert!(config.enable_default_checksum);
+        assert_eq!(
+            config.additional_checksum_algorithm,
+            Some(ChecksumAlgorithm::Crc64Nvme)
+        );
+        assert_eq!(config.additional_checksum_mode, None);
+        assert_eq!(config.full_object_checksum, true);
+    }
+
+    #[test]
+    fn with_default_value_s3_to_s3() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--source-profile",
+            "source_profile",
+            "--target-profile",
+            "target_profile",
+            "s3://source-bucket/source_key",
+            "s3://target-bucket/target_key",
+        ];
+
+        let config = build_config_from_args(args).unwrap();
+
+        assert!(config.enable_default_checksum);
+        assert_eq!(
+            config.additional_checksum_algorithm,
+            Some(ChecksumAlgorithm::Crc64Nvme)
+        );
+        assert_eq!(config.additional_checksum_mode, Some(ChecksumMode::Enabled));
+        assert_eq!(config.full_object_checksum, true);
+    }
+
+    #[test]
+    fn with_default_value_s3_to_local() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--source-profile",
+            "source_profile",
+            "s3://source-bucket/source_key",
+            "./test_data/target/",
+        ];
+
+        let config = build_config_from_args(args).unwrap();
+
+        assert!(config.enable_default_checksum);
+        assert_eq!(config.additional_checksum_algorithm, None);
+        assert_eq!(config.additional_checksum_mode, Some(ChecksumMode::Enabled));
+    }
+
+    #[test]
+    fn with_custom_value_local_to_s3() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--target-profile",
+            "target_profile",
+            "--disable-default-checksum",
+            "./test_data/source/",
+            "s3://target-bucket/target_key",
+        ];
+
+        let config = build_config_from_args(args).unwrap();
+
+        assert!(!config.enable_default_checksum);
+        assert_eq!(config.additional_checksum_algorithm, None);
+        assert_eq!(config.additional_checksum_mode, None);
+        assert_eq!(config.full_object_checksum, false);
+    }
+
+    #[test]
+    fn with_custom_value_s3_to_s3() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--source-profile",
+            "source_profile",
+            "--target-profile",
+            "target_profile",
+            "--disable-default-checksum",
+            "s3://source-bucket/source_key",
+            "s3://target-bucket/target_key",
+        ];
+
+        let config = build_config_from_args(args).unwrap();
+
+        assert!(!config.enable_default_checksum);
+        assert_eq!(config.additional_checksum_algorithm, None);
+        assert_eq!(config.additional_checksum_mode, None);
+        assert_eq!(config.full_object_checksum, false);
+    }
+
+    #[test]
+    fn with_custom_value_s3_to_local() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--source-profile",
+            "source_profile",
+            "--disable-default-checksum",
+            "s3://source-bucket/source_key",
+            "./test_data/target/",
+        ];
+
+        let config = build_config_from_args(args).unwrap();
+
+        assert!(!config.enable_default_checksum);
+        assert_eq!(config.additional_checksum_algorithm, None);
+        assert_eq!(config.additional_checksum_mode, None);
+    }
+
+    #[test]
+    fn with_default_value_local_to_s3_sha256() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--target-profile",
+            "target_profile",
+            "--additional-checksum-algorithm",
+            "SHA256",
+            "./test_data/source/",
+            "s3://target-bucket/target_key",
+        ];
+
+        let config = build_config_from_args(args).unwrap();
+
+        assert!(config.enable_default_checksum);
+        assert_eq!(
+            config.additional_checksum_algorithm,
+            Some(ChecksumAlgorithm::Sha256)
+        );
+        assert_eq!(config.additional_checksum_mode, None);
+        assert_eq!(config.full_object_checksum, false);
+    }
+
+    #[test]
+    fn with_default_value_s3_to_s3_sha256() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--source-profile",
+            "source_profile",
+            "--target-profile",
+            "target_profile",
+            "--additional-checksum-algorithm",
+            "SHA256",
+            "s3://source-bucket/source_key",
+            "s3://target-bucket/target_key",
+        ];
+
+        let config = build_config_from_args(args).unwrap();
+
+        assert!(config.enable_default_checksum);
+        assert_eq!(
+            config.additional_checksum_algorithm,
+            Some(ChecksumAlgorithm::Sha256)
+        );
+        assert_eq!(config.additional_checksum_mode, Some(ChecksumMode::Enabled));
+        assert_eq!(config.full_object_checksum, false);
+    }
+
+    #[test]
+    fn with_default_value_local_to_s3_with_custom_endpoint() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--target-endpoint-url",
+            "https://custom-endpoint.com",
+            "--target-profile",
+            "target_profile",
+            "./test_data/source/",
+            "s3://target-bucket/target_key",
+        ];
+
+        let config = build_config_from_args(args).unwrap();
+
+        assert!(!config.enable_default_checksum);
+        assert_eq!(config.additional_checksum_algorithm, None);
+        assert_eq!(config.additional_checksum_mode, None);
+        assert_eq!(config.full_object_checksum, false);
+    }
+
+    #[test]
+    fn with_default_value_s3_to_s3_with_custom_endpoint_both() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--source-endpoint-url",
+            "https://custom-endpoint.com",
+            "--target-endpoint-url",
+            "https://custom-endpoint.com",
+            "--source-profile",
+            "source_profile",
+            "--target-profile",
+            "target_profile",
+            "s3://source-bucket/source_key",
+            "s3://target-bucket/target_key",
+        ];
+
+        let config = build_config_from_args(args).unwrap();
+
+        assert!(!config.enable_default_checksum);
+        assert_eq!(config.additional_checksum_algorithm, None);
+        assert_eq!(config.additional_checksum_mode, None);
+        assert_eq!(config.full_object_checksum, false);
+    }
+
+    #[test]
+    fn with_default_value_s3_to_s3_with_custom_endpoint_source() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--source-endpoint-url",
+            "https://custom-endpoint.com",
+            "--source-profile",
+            "source_profile",
+            "--target-profile",
+            "target_profile",
+            "s3://source-bucket/source_key",
+            "s3://target-bucket/target_key",
+        ];
+
+        let config = build_config_from_args(args).unwrap();
+
+        assert!(!config.enable_default_checksum);
+        assert_eq!(config.additional_checksum_algorithm, None);
+        assert_eq!(config.additional_checksum_mode, None);
+        assert_eq!(config.full_object_checksum, false);
+    }
+
+    #[test]
+    fn with_default_value_s3_to_s3_with_custom_endpoint_target() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--target-endpoint-url",
+            "https://custom-endpoint.com",
+            "--source-profile",
+            "source_profile",
+            "--target-profile",
+            "target_profile",
+            "s3://source-bucket/source_key",
+            "s3://target-bucket/target_key",
+        ];
+
+        let config = build_config_from_args(args).unwrap();
+
+        assert!(!config.enable_default_checksum);
+        assert_eq!(config.additional_checksum_algorithm, None);
+        assert_eq!(config.additional_checksum_mode, None);
+        assert_eq!(config.full_object_checksum, false);
+    }
+
+    #[test]
+    fn with_default_value_s3_to_local_with_custom_endpoint() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--source-endpoint-url",
+            "https://custom-endpoint.com",
+            "--source-profile",
+            "source_profile",
+            "s3://source-bucket/source_key",
+            "./test_data/target/",
+        ];
+
+        let config = build_config_from_args(args).unwrap();
+
+        assert!(!config.enable_default_checksum);
+        assert_eq!(config.additional_checksum_algorithm, None);
+        assert_eq!(config.additional_checksum_mode, None);
+    }
+
+    fn init_dummy_tracing_subscriber() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("dummy=trace")
+            .try_init();
+    }
+}
