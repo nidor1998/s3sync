@@ -13,7 +13,7 @@ const MULTI_REGION_ARN_REGEX: &str = r"^s3://arn:aws:s3::?.+:accesspoint/.+";
 // e.g. "s3://arn:aws:s3express:us-east-1:111111111111:accesspoint/name--use1-az4--xa-s3/prefix".
 // The AWS SDK does not accept this ARN as a bucket name, so the access point name is used instead.
 const EXPRESS_ONEZONE_ACCESS_POINT_ARN_REGEX: &str =
-    r"^s3://arn:aws[a-z-]*:s3express:[^:/]+:[^:/]+:accesspoint/([^/]+--xa-s3)(/.*)?$";
+    r"^s3://arn:aws[a-z-]*:s3express:[^:/]+:[^:/]+:accesspoint/([^/]+--xa-s3)(/(?s:.*))?$";
 
 pub fn check_storage_path(path: &str) -> Result<String, String> {
     if is_multi_region_arn(path) || express_onezone_access_point_name(path).is_some() {
@@ -264,6 +264,9 @@ mod tests {
             ("/my_key", "my_key"),
             ("/dir1/dir2/", "dir1/dir2/"),
             ("/dir1/--xa-s3/key?x#y", "dir1/--xa-s3/key?x#y"),
+            // Any UTF-8 string is a valid S3 key, including a line feed.
+            ("/dir1\nfile", "dir1\nfile"),
+            ("/\n", "\n"),
         ] {
             let path = format!("{ARN}{suffix}");
             check_storage_path(&path).unwrap();
