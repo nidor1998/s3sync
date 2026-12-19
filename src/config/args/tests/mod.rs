@@ -8,6 +8,7 @@ fn is_express_onezone_storage_test() {
     use super::*;
 
     assert!(is_express_onezone_storage("bucket--x-s3"));
+    assert!(is_express_onezone_storage("bucket--xa-s3"));
 
     assert!(!is_express_onezone_storage("bucket-x-s3"));
     assert!(!is_express_onezone_storage("bucket--x-s3s"));

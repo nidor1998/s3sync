@@ -134,7 +134,9 @@ correctly.
 
 - Amazon S3 Express One Zone support  
   s3sync can be used
-  with [Amazon S3 Express one Zone](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-express-Endpoints.html).
+  with [Amazon S3 Express one Zone](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-express-Endpoints.html).  
+  [Access points for directory buckets](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-points-directory-buckets.html)
+  are also supported.
 
 - Object Annotation support  
   For S3-to-S3 transfers, s3sync can sync objects along with their object annotations.  
