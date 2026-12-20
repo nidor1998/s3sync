@@ -2038,6 +2038,7 @@ impl TryFrom<CLIArgs> for Config {
         };
 
         let mut enable_default_checksum = true;
+        let mut additional_checksum_mode_by_default = false;
 
         if let StoragePath::S3 { bucket, .. } = storage_path::parse_storage_path(&value.source) {
             if is_express_onezone_storage(&bucket) {
@@ -2053,6 +2054,7 @@ impl TryFrom<CLIArgs> for Config {
                     enable_default_checksum = false;
                 } else {
                     if !value.disable_default_checksum {
+                        additional_checksum_mode_by_default = checksum_mode.is_none();
                         checksum_mode = Some(ChecksumMode::Enabled);
                     }
                 }
@@ -2398,6 +2400,7 @@ impl TryFrom<CLIArgs> for Config {
             sync_latest_object_annotations: value.sync_latest_object_annotations,
             disable_check_annotation_etag: value.disable_check_annotation_etag,
             enable_default_checksum,
+            additional_checksum_mode_by_default,
         })
     }
 }

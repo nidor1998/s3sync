@@ -307,4 +307,136 @@ mod tests {
             .with_env_filter("dummy=trace")
             .try_init();
     }
+
+    #[tokio::test]
+    async fn custom_endpoint_disables_default_checksum_local_to_s3() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--target-profile",
+            "target_profile",
+            "./test_data/source/",
+            "s3://target-bucket/target_key",
+        ];
+
+        let mut config = build_config_from_args(args).unwrap();
+        assert!(config.enable_default_checksum);
+
+        // Simulates an endpoint URL that is not given by the arguments.
+        config.target_client_config.as_mut().unwrap().endpoint_url =
+            Some("https://my.endpoint.local".to_string());
+        config.disable_default_checksum_if_custom_endpoint().await;
+
+        assert!(!config.enable_default_checksum);
+        assert_eq!(config.additional_checksum_algorithm, None);
+        assert_eq!(config.additional_checksum_mode, None);
+        assert!(!config.full_object_checksum);
+        assert_eq!(
+            config
+                .target_client_config
+                .unwrap()
+                .request_checksum_calculation,
+            RequestChecksumCalculation::WhenRequired
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_endpoint_disables_default_checksum_s3_to_s3() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--source-profile",
+            "source_profile",
+            "--target-profile",
+            "target_profile",
+            "s3://source-bucket/source_key",
+            "s3://target-bucket/target_key",
+        ];
+
+        let mut config = build_config_from_args(args).unwrap();
+        assert!(config.enable_default_checksum);
+        assert!(config.additional_checksum_mode_by_default);
+
+        config.source_client_config.as_mut().unwrap().endpoint_url =
+            Some("https://my.endpoint.local".to_string());
+        config.disable_default_checksum_if_custom_endpoint().await;
+
+        assert!(!config.enable_default_checksum);
+        assert!(!config.additional_checksum_mode_by_default);
+        assert_eq!(config.additional_checksum_algorithm, None);
+        assert_eq!(config.additional_checksum_mode, None);
+        assert!(!config.full_object_checksum);
+    }
+
+    #[tokio::test]
+    async fn custom_endpoint_keeps_explicit_checksum_options() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--source-profile",
+            "source_profile",
+            "--target-profile",
+            "target_profile",
+            "--enable-additional-checksum",
+            "--additional-checksum-algorithm",
+            "SHA256",
+            "s3://source-bucket/source_key",
+            "s3://target-bucket/target_key",
+        ];
+
+        let mut config = build_config_from_args(args).unwrap();
+        assert!(!config.enable_default_checksum);
+        assert!(!config.additional_checksum_mode_by_default);
+
+        config.target_client_config.as_mut().unwrap().endpoint_url =
+            Some("https://my.endpoint.local".to_string());
+        config.disable_default_checksum_if_custom_endpoint().await;
+
+        assert_eq!(
+            config.additional_checksum_algorithm,
+            Some(ChecksumAlgorithm::Sha256)
+        );
+        assert_eq!(config.additional_checksum_mode, Some(ChecksumMode::Enabled));
+        assert_eq!(
+            config
+                .target_client_config
+                .unwrap()
+                .request_checksum_calculation,
+            RequestChecksumCalculation::WhenSupported
+        );
+    }
+
+    #[tokio::test]
+    async fn custom_endpoint_keeps_explicit_algorithm_and_drops_default_mode() {
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--source-profile",
+            "source_profile",
+            "--target-profile",
+            "target_profile",
+            "--additional-checksum-algorithm",
+            "SHA256",
+            "s3://source-bucket/source_key",
+            "s3://target-bucket/target_key",
+        ];
+
+        let mut config = build_config_from_args(args).unwrap();
+        assert!(!config.enable_default_checksum);
+        assert!(config.additional_checksum_mode_by_default);
+
+        config.target_client_config.as_mut().unwrap().endpoint_url =
+            Some("https://my.endpoint.local".to_string());
+        config.disable_default_checksum_if_custom_endpoint().await;
+
+        assert_eq!(
+            config.additional_checksum_algorithm,
+            Some(ChecksumAlgorithm::Sha256)
+        );
+        assert_eq!(config.additional_checksum_mode, None);
+    }
 }

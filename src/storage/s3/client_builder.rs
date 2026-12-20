@@ -11,8 +11,17 @@ use aws_smithy_runtime_api::client::stalled_stream_protection::StalledStreamProt
 use aws_smithy_types::timeout::TimeoutConfig;
 use aws_types::SdkConfig;
 use aws_types::region::Region;
+use aws_types::service_config::ServiceConfigKey;
 
 impl ClientConfig {
+    /// Returns true if the S3 client built from this config uses a custom endpoint URL.
+    ///
+    /// Besides `endpoint_url` of this config, this covers the endpoints the SDK loads by itself:
+    /// `AWS_ENDPOINT_URL`/`AWS_ENDPOINT_URL_S3` and `endpoint_url` in the profile.
+    pub async fn has_custom_endpoint_url(&self) -> bool {
+        resolve_endpoint_url(&self.load_sdk_config().await).is_some()
+    }
+
     pub async fn create_client(&self) -> Client {
         let mut config_builder = Builder::from(&self.load_sdk_config().await)
             .force_path_style(self.force_path_style)
@@ -198,6 +207,25 @@ impl ClientConfig {
     }
 }
 
+// Resolves the endpoint URL in the same order as `aws_sdk_s3::config::Builder::from(&SdkConfig)`.
+fn resolve_endpoint_url(sdk_config: &SdkConfig) -> Option<String> {
+    if sdk_config.get_origin("endpoint_url").is_client_config() {
+        return sdk_config.endpoint_url().map(str::to_string);
+    }
+
+    let service_config_key = ServiceConfigKey::builder()
+        .service_id("S3")
+        .env("AWS_ENDPOINT_URL")
+        .profile("endpoint_url")
+        .build()
+        .expect("all fields are set");
+
+    sdk_config
+        .service_config()
+        .and_then(|service_config| service_config.load_config(service_config_key))
+        .or_else(|| sdk_config.endpoint_url().map(str::to_string))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,6 +234,25 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::Semaphore;
     use tracing_subscriber::EnvFilter;
+
+    #[test]
+    fn resolve_endpoint_url_without_endpoint_url() {
+        let sdk_config = SdkConfig::builder().build();
+
+        assert_eq!(resolve_endpoint_url(&sdk_config), None);
+    }
+
+    #[test]
+    fn resolve_endpoint_url_with_endpoint_url() {
+        let sdk_config = SdkConfig::builder()
+            .endpoint_url("https://my.endpoint.local")
+            .build();
+
+        assert_eq!(
+            resolve_endpoint_url(&sdk_config),
+            Some("https://my.endpoint.local".to_string())
+        );
+    }
 
     #[tokio::test]
     async fn create_client_from_credentials() {
@@ -242,6 +289,8 @@ mod tests {
             accelerate: false,
             request_payer: None,
         };
+
+        assert!(client_config.has_custom_endpoint_url().await);
 
         let client = client_config.create_client().await;
 
