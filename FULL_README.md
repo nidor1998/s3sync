@@ -111,6 +111,7 @@
     * [--put-last-modified-metadata](#--put-last-modified-metadata)
     * [--additional-checksum-algorithm](#--additional-checksum-algorithm)
     * [--enable-additional-checksum](#--enable-additional-checksum)
+    * [--disable-default-checksum](#--disable-default-checksum)
     * [--disable-multipart-verify](#--disable-multipart-verify)
     * [--disable-multipart-source-if-match](#--disable-multipart-source-if-match)
     * [-v](#-v)
@@ -158,7 +159,10 @@ the entire object.
 With `--auto-chunksize` option, s3sync automatically calculates the correct chunk size for multipart upload (But it will
 need more API calls and time).  
 In the case of S3 to S3, s3sync simply compares ETags that are calculated by S3.  
-Optionally, s3sync can also calculate and compare additional checksum (SHA256/SHA1/CRC32/CRC32C/CRC64NVME/MD5/SHA512/XXHASH128/XXHASH3/XXHASH64) for each
+With Amazon S3, s3sync also uses an additional checksum (CRC64NVME, full object) by default: it is stored with each
+uploaded object and verified. A CRC64NVME mismatch fails the sync
+(see [Default additional checksum](#Default-additional-checksum)).  
+Optionally, s3sync can also calculate and compare another additional checksum (SHA256/SHA1/CRC32/CRC32C/CRC64NVME/MD5/SHA512/XXHASH128/XXHASH3/XXHASH64) for each
 object.  
 If you want to obtain evidence of the integrity check, you can use `-vv` option to output the verification information.
 
@@ -229,7 +233,8 @@ S3 to Local, `c7a.xlarge(4vCPU, 8GB)` 16 objects(6GiB each), 96.00 GiB | 166.63 
 are end-to-end integrity verified(MD5, SHA256).  
 ETag/additional checksum verification is costly in the case of S3 to Local. Because s3sync needs to read the entire
 downloaded object from the local disk to calculate ETag/checksum.   
-You can disable it with `--disable-etag-verify` and remove `--enable-additional-checksum`. Without all verifications,
+You can disable it with `--disable-etag-verify` and `--disable-default-checksum`, and by removing
+`--enable-additional-checksum`. Without all verifications,
 the result was 96.00 GiB | 505.33 MiB/sec, 3.2 minutes.
 
 Note: Above the case, the bottleneck is the disk I/O (Maximum throughput is 500MB/s).
@@ -779,6 +784,9 @@ Warning: If you use a custom endpoint, you may need to specify `--source-force-p
 Note: S3-compatible storage is supported on a **best-effort basis**. See the [Scope](#Scope) section
 and [About testing](#About-testing) for details.
 
+Note: With a custom endpoint, the default additional checksum (CRC64NVME) is disabled, because S3-compatible storage
+may not support it. See [Default additional checksum](#Default-additional-checksum).
+
 ```bash
 s3sync --target-endpoint-url https://foo --target-force-path-style /path/to/local s3://bucket-name/prefix 
 ```
@@ -823,7 +831,9 @@ s3sync --delete s3://bucket-name1/prefix s3://bucket-name2/prefix
 ### Object integrity check detail
 
 s3sync calculates ETag(MD5) for a source object and compares them with the checksums in the target.  
-Optionally, s3sync can also calculate and compare additional checksum(SHA256/SHA1/CRC32/CRC32C/CRC64NVME/MD5/SHA512/XXHASH128/XXHASH3/XXHASH64) for each
+With Amazon S3, s3sync also uses an additional checksum (CRC64NVME, full object) by default
+(see [Default additional checksum](#Default-additional-checksum)).  
+Optionally, s3sync can also calculate and compare another additional checksum(SHA256/SHA1/CRC32/CRC32C/CRC64NVME/MD5/SHA512/XXHASH128/XXHASH3/XXHASH64) for each
 object.
 
 ETag is not always MD5. If the object is uploaded with multipart upload, ETag is not MD5 digest but the MD5 digest of
@@ -844,7 +854,7 @@ s3sync uses the following elements to verify the integrity of the object.
   This header is SHA256 digest of the request payload.    
   Note: Some S3-compatible storage ignores this header.
 
-- Additional checksum algorithm (Optional)  
+- Additional checksum algorithm (CRC64NVME by default with Amazon S3, other algorithms are optional)  
   Amazon S3 uses this header to verify the integrity of the object and denies the request if the checksum does not
   match.   
   And s3sync can calculate and compare additional checksum algorithm that S3 returns.
@@ -860,6 +870,44 @@ If you want strict integrity check, use `--auto-chunksize`, but it will need mor
 
 For more information,
 see  [Checking object integrity in Amazon S3](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity.html).
+
+#### Default additional checksum
+
+With Amazon S3, s3sync uses an additional checksum (CRC64NVME, full object checksum) by default, without any option.
+
+- Local to S3  
+  s3sync calculates CRC64NVME of the local file, uploads the object with it, and compares it with the checksum that
+  S3 returns.
+- S3 to S3  
+  The target object is uploaded with CRC64NVME. It is compared with the checksum of the source object if the source
+  object has a CRC64NVME checksum.
+- S3 to Local  
+  If the source object has a full object checksum, s3sync calculates the checksum of the downloaded file and compares
+  it with that of the source object.
+
+A source object without a comparable checksum is transferred without additional checksum verification, and without a
+warning: an object that has no additional checksum, an object that has a checksum of another algorithm (S3 to S3), or
+an object that has a composite checksum. Verifying a composite checksum needs the object parts
+(`s3:GetObjectAttributes`), so it is done only with `--enable-additional-checksum`. ETag verification is not
+affected.
+
+If the CRC64NVME checksums do not match, the sync fails with an error, instead of a warning. This also applies when
+CRC64NVME is specified explicitly with `--additional-checksum-algorithm CRC64NVME`. The exception is a local source
+file that was modified during the transfer (its modification time or size has changed): it is skipped with a warning,
+like any other source object modified during the transfer.
+
+The default additional checksum is not used in the following cases.
+
+- `--disable-default-checksum` is specified.
+- A custom endpoint is used for the source or the target: `--source-endpoint-url`/`--target-endpoint-url`,
+  `AWS_ENDPOINT_URL`/`AWS_ENDPOINT_URL_S3` environment variables, or `endpoint_url` in the profile.
+  S3-compatible storage may not support CRC64NVME.
+- `--additional-checksum-algorithm` is specified. The specified algorithm is used for the upload instead.
+- Amazon S3 Express One Zone. It has its own default (CRC64NVME), which is controlled by
+  `--disable-express-one-zone-additional-checksum`.
+
+Checksum options given explicitly (e.g. `--additional-checksum-algorithm`, `--enable-additional-checksum`) are always
+kept.
 
 #### Matrix of s3sync end-to-end object integrity check
 
@@ -893,7 +941,9 @@ algorithm for verification by default(CRC64NVME).
 | multipart object | always verify | always verify | verify as much as possible (without `--auto-chunksize`)<br/> always verify(with `--auto-chunksize`) |
 | single object    | always verify | always verify | always verify                                                                                       |
 
-Note: To enable end-to-end additional checksum verification, `--enable-additional-checksum` must be specified.  
+Note: In the case of S3 to Local or S3 to S3, a full object checksum is verified by default with Amazon S3 (see
+[Default additional checksum](#Default-additional-checksum)). To verify a composite checksum, or to verify with a
+custom endpoint, `--enable-additional-checksum` must be specified.  
 Note: In the case of S3 to S3, the same checksum algorithm must be used for both source and target.
 
 ### --auto-chunksize option
@@ -1271,7 +1321,22 @@ Calculating an additional checksum is costly with large local objects.
 SHA256/SHA1 additional checksum, in particular, may require significant processing time.
 
 Warning: Even if the object was uploaded with additional checksum, without this option, s3sync does not verify
-additional checksum.
+additional checksum, except for a full object checksum with Amazon S3, which is verified by default (see
+[--disable-default-checksum](#--disable-default-checksum)).
+
+### --disable-default-checksum
+
+With Amazon S3, s3sync uses an additional checksum (CRC64NVME, full object checksum) by default: an object is uploaded
+with CRC64NVME, and a full object checksum of a source object is verified. A CRC64NVME mismatch fails the sync.  
+This option disables that default. Checksum options given explicitly are not affected.
+
+This option is automatically enabled when a custom endpoint is used (`--source-endpoint-url`/`--target-endpoint-url`,
+`AWS_ENDPOINT_URL`/`AWS_ENDPOINT_URL_S3` environment variables, or `endpoint_url` in the profile).
+
+Calculating an additional checksum is costly with large local objects, although CRC64NVME is much faster than
+SHA256/SHA1.
+
+For more information, see [Default additional checksum](#Default-additional-checksum).
 
 ### --disable-multipart-verify
 
@@ -1505,6 +1570,8 @@ Verification:
           This option cannot be used with SHA1/SHA256/SHA512/MD5/XXHASH128/XXHASH3/XXHASH64 additional checksum. [env: FULL_OBJECT_CHECKSUM=]
       --enable-additional-checksum
           Enable additional checksum for download [env: ENABLE_ADDITIONAL_CHECKSUM=]
+      --disable-default-checksum
+          Disable default additional checksum(CRC64NVME), this option automatically enabled when source-endpoint-url or target-endpoint-url is specified. [env: DISABLE_DEFAULT_CHECKSUM=]
       --disable-multipart-verify
           Disable multipart upload verification with ETag/additional checksum [env: DISABLE_MULTIPART_VERIFY=]
       --disable-etag-verify

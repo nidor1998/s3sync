@@ -18,9 +18,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The access point can also be specified by its ARN
   (e.g. `s3://arn:aws:s3express:ap-northeast-1:000000000000:accesspoint/my-access-point--apne1-az4--xa-s3`).
   Only the access point name of the ARN is used; the region is taken from the usual configuration.
+- Added `--disable-default-checksum`, which turns off the default additional checksum (CRC64NVME) described below.
 
 ### Changed
 
+- An additional checksum (CRC64NVME, full object checksum) is now used by default with Amazon S3, without any option.
+  Previously, an additional checksum was used only with `--additional-checksum-algorithm` /
+  `--enable-additional-checksum` (or with S3 Express One Zone).
+    - Local to S3: the object is uploaded with CRC64NVME, and the checksum calculated from the local file is compared
+      with the one S3 returns.
+    - S3 to S3: the target object is uploaded with CRC64NVME, and it is compared with the checksum of the source
+      object if the source object has a CRC64NVME checksum.
+    - S3 to Local: if the source object has a full object checksum, it is compared with the checksum calculated from
+      the downloaded file.
+    - A source object without a comparable checksum (no additional checksum, another algorithm, or a composite
+      checksum) is transferred without additional checksum verification and without a warning. A composite checksum
+      is still verified with `--enable-additional-checksum`, so a default sync does not need
+      `s3:GetObjectAttributes`.
+    - The default is not used when `--disable-default-checksum` or `--additional-checksum-algorithm` is specified, or
+      when a custom endpoint is used for the source or the target (`--source-endpoint-url`/`--target-endpoint-url`,
+      `AWS_ENDPOINT_URL`/`AWS_ENDPOINT_URL_S3`, or `endpoint_url` in the profile), because S3-compatible storage may
+      not support CRC64NVME. Checksum options given explicitly are kept.
+    - S3 Express One Zone keeps its own default (`--disable-express-one-zone-additional-checksum`).
+- A full object checksum (CRC64NVME) mismatch now fails the sync with an error. Previously, it was reported as a
+  warning. This also applies when `--additional-checksum-algorithm CRC64NVME` is specified explicitly. A local source
+  file that was modified during the transfer (its modification time or size has changed) is skipped with a warning
+  instead, like any other source object modified during the transfer.
 - [Breaking change] The following options are no longer read from environment variables. Their variable names are
   too generic: a shell, a CI system or another tool may set them for an unrelated purpose, which could silently
   change what s3sync does (e.g. `DELETE=true` enabled `--delete`). Set these options on the command line instead.
