@@ -1899,12 +1899,25 @@ impl ObjectSyncer {
             None
         };
 
-        // If additional_checksum_mode is not set, do not build object checksum regardless of the existence of checksum.
-        let checksum_algorithm = if self.base.config.additional_checksum_mode.is_none() {
+        // If the checksum mode was only enabled by default, only a full object checksum is
+        // verified. A composite checksum needs the object parts from GetObjectAttributes, which
+        // a default sync must not require (s3:GetObjectAttributes may not be granted), so it is
+        // handled as if the object had no additional checksum.
+        let skip_composite_checksum = self.base.config.additional_checksum_mode_by_default
+            && !is_full_object_checksum(&final_checksum);
+        let additional_checksum_algorithm = if skip_composite_checksum {
             None
         } else {
-            checksum_algorithm
+            additional_checksum_algorithm
         };
+
+        // If additional_checksum_mode is not set, do not build object checksum regardless of the existence of checksum.
+        let checksum_algorithm =
+            if self.base.config.additional_checksum_mode.is_none() || skip_composite_checksum {
+                None
+            } else {
+                checksum_algorithm
+            };
 
         let object_parts = self
             .get_object_parts_if_necessary(
@@ -4879,6 +4892,17 @@ mod tests {
         ObjectSyncer,
         async_channel::Receiver<crate::types::SyncStatistics>,
     ) {
+        build_fake_s3_object_syncer_with(fake_s3, extra_args, |_| {}).await
+    }
+
+    async fn build_fake_s3_object_syncer_with(
+        fake_s3: &crate::storage::s3::fake_s3::FakeS3,
+        extra_args: &[&str],
+        modify_config: impl FnOnce(&mut Config),
+    ) -> (
+        ObjectSyncer,
+        async_channel::Receiver<crate::types::SyncStatistics>,
+    ) {
         let mut args = vec![
             "s3sync",
             "--source-access-key",
@@ -4904,7 +4928,8 @@ mod tests {
         ];
         args.extend_from_slice(extra_args);
         args.extend_from_slice(&["s3://source-bucket", "s3://target-bucket"]);
-        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let mut config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        modify_config(&mut config);
 
         let cancellation_token = create_pipeline_cancellation_token();
         let (stats_sender, stats_receiver) = async_channel::unbounded();
@@ -4945,6 +4970,130 @@ mod tests {
     ) -> bool {
         std::iter::from_fn(|| stats_receiver.try_recv().ok())
             .any(|stats| matches!(stats, SyncWarning { .. }))
+    }
+
+    const OBJECT_PARTS_ATTRIBUTES: &str = "<GetObjectAttributesResponse><ObjectParts>\
+         <PartsCount>2</PartsCount><IsTruncated>false</IsTruncated>\
+         <Part><PartNumber>1</PartNumber><Size>5242880</Size></Part>\
+         <Part><PartNumber>2</PartNumber><Size>1048576</Size></Part>\
+         </ObjectParts></GetObjectAttributesResponse>";
+    const COMPOSITE_SHA256: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=-2";
+
+    fn composite_sha256_get_object_output() -> GetObjectOutput {
+        GetObjectOutput::builder()
+            .e_tag(MULTIPART_E_TAG)
+            .content_length(6 * 1024 * 1024)
+            .checksum_sha256(COMPOSITE_SHA256)
+            .build()
+    }
+
+    // With the checksum mode enabled only by default, a composite checksum is not verified, so
+    // a default sync does not call GetObjectAttributes.
+    #[tokio::test]
+    async fn build_object_checksum_skips_composite_checksum_with_mode_enabled_by_default() {
+        use crate::storage::s3::fake_s3::FakeS3;
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start(|_| (403, "<Error><Code>AccessDenied</Code></Error>")).await;
+        // The fake endpoint turns the defaults off, so the state of a default sync is set directly.
+        let (syncer, _stats_receiver) = build_fake_s3_object_syncer_with(&fake_s3, &[], |config| {
+            config.additional_checksum_mode = Some(aws_sdk_s3::types::ChecksumMode::Enabled);
+            config.additional_checksum_mode_by_default = true;
+        })
+        .await;
+
+        let object_checksum = syncer
+            .build_object_checksum(
+                "key",
+                &composite_sha256_get_object_output(),
+                Some(&[ChecksumAlgorithm::Sha256]),
+                Some(COMPOSITE_SHA256.to_string()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(object_checksum.checksum_algorithm, None);
+        assert_eq!(object_checksum.final_checksum, None);
+        assert!(object_checksum.object_parts.is_none());
+        assert!(fake_s3.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn build_object_checksum_keeps_full_object_checksum_with_mode_enabled_by_default() {
+        use crate::storage::s3::fake_s3::FakeS3;
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start(|_| (403, "<Error><Code>AccessDenied</Code></Error>")).await;
+        let (syncer, _stats_receiver) = build_fake_s3_object_syncer_with(&fake_s3, &[], |config| {
+            config.additional_checksum_mode = Some(aws_sdk_s3::types::ChecksumMode::Enabled);
+            config.additional_checksum_mode_by_default = true;
+        })
+        .await;
+
+        let get_object_output = GetObjectOutput::builder()
+            .e_tag(MULTIPART_E_TAG)
+            .content_length(6 * 1024 * 1024)
+            .checksum_crc64_nvme("ZfX5vT9m/o8=")
+            .build();
+
+        let object_checksum = syncer
+            .build_object_checksum(
+                "key",
+                &get_object_output,
+                Some(&[ChecksumAlgorithm::Crc64Nvme]),
+                Some("ZfX5vT9m/o8=".to_string()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            object_checksum.checksum_algorithm,
+            Some(ChecksumAlgorithm::Crc64Nvme)
+        );
+        assert_eq!(
+            object_checksum.final_checksum,
+            Some("ZfX5vT9m/o8=".to_string())
+        );
+        assert!(fake_s3.requests().is_empty());
+    }
+
+    // With --enable-additional-checksum, a composite checksum is still verified with the object
+    // parts from GetObjectAttributes.
+    #[tokio::test]
+    async fn build_object_checksum_keeps_composite_checksum_with_explicit_mode() {
+        use crate::storage::s3::fake_s3::FakeS3;
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start(|_| (200, OBJECT_PARTS_ATTRIBUTES)).await;
+        let (syncer, _stats_receiver) =
+            build_fake_s3_object_syncer(&fake_s3, &["--enable-additional-checksum"]).await;
+
+        let object_checksum = syncer
+            .build_object_checksum(
+                "key",
+                &composite_sha256_get_object_output(),
+                Some(&[ChecksumAlgorithm::Sha256]),
+                Some(COMPOSITE_SHA256.to_string()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            object_checksum.checksum_algorithm,
+            Some(ChecksumAlgorithm::Sha256)
+        );
+        assert_eq!(
+            object_checksum.final_checksum,
+            Some(COMPOSITE_SHA256.to_string())
+        );
+        assert_eq!(object_checksum.object_parts.unwrap().len(), 2);
+        assert_eq!(fake_s3.requests().len(), 1);
     }
 
     // A multipart upload object always has object parts, so no object parts means that the
