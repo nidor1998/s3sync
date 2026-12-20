@@ -2358,7 +2358,12 @@ impl UploadManager {
         {
             // If default checksum is enabled, skip additional checksum verification
             // when the source checksum is not available CRC64NVME checksum (pre-2025 or CRC32 objects).
-            if self.config.enable_default_checksum {
+            // The same applies when the checksum mode was only enabled by default (an explicit
+            // target algorithm or an Express One Zone target): the user did not ask for
+            // verification, so a source object without a matching checksum is not worth a warning.
+            if self.config.enable_default_checksum
+                || self.config.additional_checksum_mode_by_default
+            {
                 return Ok(());
             }
 
@@ -3284,8 +3289,16 @@ mod tests {
     // Validates an object whose source checksum cannot be compared with the target checksum and
     // returns whether a warning was reported.
     async fn validate_checksum_without_source_checksum_warns(extra_args: &[&str]) -> bool {
+        validate_checksum_without_source_checksum_warns_with(extra_args, |_| {}).await
+    }
+
+    async fn validate_checksum_without_source_checksum_warns_with(
+        extra_args: &[&str],
+        modify_config: impl FnOnce(&mut Config),
+    ) -> bool {
         let fake_s3 = FakeS3::start(|_| (500, "")).await;
-        let config = build_fake_s3_config(&fake_s3, extra_args);
+        let mut config = build_fake_s3_config(&fake_s3, extra_args);
+        modify_config(&mut config);
         let mut upload_manager = build_fake_s3_upload_manager(config, 1024, None).await;
 
         upload_manager
@@ -3330,6 +3343,26 @@ mod tests {
                 "--additional-checksum-algorithm",
                 "SHA256",
             ])
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_checksum_with_mode_enabled_by_default_does_not_warn() {
+        init_dummy_tracing_subscriber();
+
+        // The fake endpoint turns the defaults off, so the state of an S3 to S3 sync with an
+        // explicit algorithm and the checksum mode enabled by default is set directly.
+        assert!(
+            !validate_checksum_without_source_checksum_warns_with(
+                &["--additional-checksum-algorithm", "SHA256"],
+                |config| {
+                    config.additional_checksum_mode =
+                        Some(aws_sdk_s3::types::ChecksumMode::Enabled);
+                    config.additional_checksum_mode_by_default = true;
+                    assert!(!config.enable_default_checksum);
+                },
+            )
             .await
         );
     }
