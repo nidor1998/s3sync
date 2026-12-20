@@ -9,3 +9,13 @@ region = eu-west-1
 aws_access_key_id = config_only_access_key
 aws_secret_access_key = config_only_secret_access_key
 
+
+[profile with_services]
+region = eu-west-1
+services = custom-services
+aws_access_key_id = with_services_access_key
+aws_secret_access_key = with_services_secret_access_key
+
+[services custom-services]
+s3 =
+  endpoint_url = https://services.endpoint.local

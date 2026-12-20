@@ -48,6 +48,17 @@ impl ClientConfig {
             .region(self.build_region_provider())
             .retry_config(self.build_retry_config());
 
+        // Select the profile for the whole SDK config, not only for the credentials and the
+        // region. Otherwise the remaining profile settings, such as `endpoint_url` in the
+        // `[services ...]` section the profile refers to, are read from the default profile.
+        if let crate::types::S3Credentials::Profile(profile_name) = &self.credential {
+            config_loader = config_loader.profile_name(profile_name);
+
+            if let Some(profile_files) = self.build_profile_files() {
+                config_loader = config_loader.profile_files(profile_files);
+            }
+        }
+
         if let Some(endpoint_url) = &self.endpoint_url {
             config_loader = config_loader.endpoint_url(endpoint_url);
         };
@@ -755,6 +766,29 @@ mod tests {
 
         assert_eq!(creds.access_key_id(), "config_only_access_key");
         assert_eq!(creds.secret_access_key(), "config_only_secret_access_key");
+    }
+
+    #[tokio::test]
+    async fn create_client_from_profile_with_services_endpoint_url() {
+        // `--source-profile`/`--target-profile` must select the profile for the whole
+        // SDK config, not only for the credentials and the region. Otherwise
+        // `endpoint_url` in the `[services ...]` section the profile refers to is ignored.
+        init_dummy_tracing_subscriber();
+
+        let mut client_config = create_client_config_with_location(ClientConfigLocation {
+            aws_config_file: Some("./test_data/test_config/config".into()),
+            aws_shared_credentials_file: Some("./test_data/test_config/credentials".into()),
+        });
+        client_config.credential =
+            crate::types::S3Credentials::Profile("with_services".to_string());
+
+        let sdk_config = client_config.load_sdk_config().await;
+
+        assert_eq!(
+            resolve_endpoint_url(&sdk_config),
+            Some("https://services.endpoint.local".to_string())
+        );
+        assert!(client_config.has_custom_endpoint_url().await);
     }
 
     #[test]
