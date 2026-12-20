@@ -1353,11 +1353,16 @@ memory.**
 
 ### --disable-additional-checksum-verify
 
-When `--additional-checksum-algorithm` is specified, s3sync verifies the additional checksum of the target object.  
+When an additional checksum is used for the upload (`--additional-checksum-algorithm`, or the
+[default additional checksum](#Default-additional-checksum)), s3sync verifies the additional checksum of the target
+object.  
 But if source S3-compatible storage does not support additional checksum, s3sync cannot verify the additional
 checksum.  
 In this case, you can disable the verification with this option, while keeping the additional checksum in the target
 object.
+
+This option can be used without `--additional-checksum-algorithm`: the object is then uploaded with the default
+additional checksum (CRC64NVME), which is not verified.
 
 ### --disable-multipart-source-if-match
 

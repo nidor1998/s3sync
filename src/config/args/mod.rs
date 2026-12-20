@@ -497,7 +497,7 @@ This option cannot be used with SHA1/SHA256/SHA512/MD5/XXHASH128/XXHASH3/XXHASH6
     #[arg(long, env, default_value_t = DEFAULT_DISABLE_ETAG_VERIFY, help_heading = "Verification")]
     disable_etag_verify: bool,
 
-    #[arg(long, env, requires = "additional_checksum_algorithm", default_value_t = DEFAULT_DISABLE_ADDITIONAL_CHECKSUM_VERIFY, help_heading = "Verification",
+    #[arg(long, env, default_value_t = DEFAULT_DISABLE_ADDITIONAL_CHECKSUM_VERIFY, help_heading = "Verification",
     long_help=r#"Disable additional checksum verification 
 But use additional checksum for upload (The hash value is stored in the target object)."#)]
     disable_additional_checksum_verify: bool,

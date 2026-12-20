@@ -941,4 +941,206 @@ mod tests {
         helper.delete_directory_bucket_with_cascade(&bucket1).await;
         helper.delete_directory_bucket_with_cascade(&bucket2).await;
     }
+
+    // Without --disable-default-checksum, a directory bucket still uses its own default.
+    #[tokio::test]
+    async fn local_to_s3_without_disable_default_checksum() {
+        TestHelper::init_dummy_tracing_subscriber();
+
+        let bucket1 = format!("s3e2e-{}{}", Uuid::new_v4(), EXPRESS_ONE_ZONE_BUCKET_SUFFIX);
+        let bucket2 = format!("s3e2e-{}{}", Uuid::new_v4(), EXPRESS_ONE_ZONE_BUCKET_SUFFIX);
+
+        let helper = TestHelper::new().await;
+        helper
+            .create_directory_bucket(&bucket1, EXPRESS_ONE_ZONE_AZ)
+            .await;
+        helper
+            .create_directory_bucket(&bucket2, EXPRESS_ONE_ZONE_AZ)
+            .await;
+
+        {
+            let target_bucket_url = format!("s3://{}", bucket1);
+            let args = vec![
+                "s3sync",
+                "--target-profile",
+                "s3sync-e2e-test",
+                "./test_data/e2e_test/case1/",
+                &target_bucket_url,
+            ];
+            let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+            let cancellation_token = create_pipeline_cancellation_token();
+            let mut pipeline = Pipeline::new(config.clone(), cancellation_token).await;
+
+            pipeline.run().await;
+            assert!(!pipeline.has_error());
+
+            let stats = TestHelper::get_stats_count(pipeline.get_stats_receiver());
+            assert_eq!(stats.sync_complete, 5);
+            assert_eq!(stats.e_tag_verified, 0);
+            assert_eq!(stats.checksum_verified, 5);
+            assert_eq!(stats.sync_warning, 0);
+        }
+
+        // The default checksum of Amazon S3 does not replace the disabled default of a
+        // directory bucket.
+        {
+            let target_bucket_url = format!("s3://{}", bucket2);
+            let args = vec![
+                "s3sync",
+                "--target-profile",
+                "s3sync-e2e-test",
+                "--disable-express-one-zone-additional-checksum",
+                "./test_data/e2e_test/case1/",
+                &target_bucket_url,
+            ];
+            let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+            let cancellation_token = create_pipeline_cancellation_token();
+            let mut pipeline = Pipeline::new(config.clone(), cancellation_token).await;
+
+            pipeline.run().await;
+            assert!(!pipeline.has_error());
+
+            let stats = TestHelper::get_stats_count(pipeline.get_stats_receiver());
+            assert_eq!(stats.sync_complete, 5);
+            assert_eq!(stats.e_tag_verified, 0);
+            assert_eq!(stats.checksum_verified, 0);
+            assert_eq!(stats.sync_warning, 0);
+        }
+
+        helper.delete_directory_bucket_with_cascade(&bucket1).await;
+        helper.delete_directory_bucket_with_cascade(&bucket2).await;
+    }
+
+    // The default checksum applies to a general purpose bucket target of a directory bucket
+    // source.
+    #[tokio::test]
+    async fn directory_bucket_to_general_purpose_bucket_with_default_checksum() {
+        TestHelper::init_dummy_tracing_subscriber();
+
+        let bucket1 = format!("s3e2e-{}{}", Uuid::new_v4(), EXPRESS_ONE_ZONE_BUCKET_SUFFIX);
+        let bucket2 = TestHelper::generate_bucket_name();
+
+        let helper = TestHelper::new().await;
+        helper
+            .create_directory_bucket(&bucket1, EXPRESS_ONE_ZONE_AZ)
+            .await;
+        helper.create_bucket(&bucket2, REGION).await;
+
+        let source_bucket_url = format!("s3://{}", bucket1);
+        let target_bucket_url = format!("s3://{}", bucket2);
+
+        helper
+            .sync_directory_bucket_test_data(&source_bucket_url)
+            .await;
+
+        {
+            let args = vec![
+                "s3sync",
+                "--source-profile",
+                "s3sync-e2e-test",
+                "--target-profile",
+                "s3sync-e2e-test",
+                // Without this, the storage class of the source objects (EXPRESS_ONEZONE) is
+                // used for the target, which a general purpose bucket rejects.
+                "--storage-class",
+                "STANDARD",
+                &source_bucket_url,
+                &target_bucket_url,
+            ];
+
+            let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+            let cancellation_token = create_pipeline_cancellation_token();
+            let mut pipeline = Pipeline::new(config.clone(), cancellation_token).await;
+
+            pipeline.run().await;
+            assert!(!pipeline.has_error());
+
+            let stats = TestHelper::get_stats_count(pipeline.get_stats_receiver());
+            assert_eq!(stats.sync_complete, 5);
+            assert_eq!(stats.e_tag_verified, 0);
+            assert_eq!(stats.checksum_verified, 5);
+            assert_eq!(stats.sync_warning, 0);
+
+            let source = helper.head_object(&bucket1, "data1", None).await;
+            let target = helper.head_object(&bucket2, "data1", None).await;
+            assert!(target.checksum_crc64_nvme().is_some());
+            assert_eq!(source.checksum_crc64_nvme(), target.checksum_crc64_nvme());
+        }
+
+        helper.delete_directory_bucket_with_cascade(&bucket1).await;
+        helper.delete_bucket_with_cascade(&bucket2).await;
+    }
+
+    // The default checksum of a general purpose bucket source is verified with a directory
+    // bucket target.
+    #[tokio::test]
+    async fn general_purpose_bucket_to_directory_bucket_with_default_checksum() {
+        TestHelper::init_dummy_tracing_subscriber();
+
+        let bucket1 = TestHelper::generate_bucket_name();
+        let bucket2 = format!("s3e2e-{}{}", Uuid::new_v4(), EXPRESS_ONE_ZONE_BUCKET_SUFFIX);
+
+        let helper = TestHelper::new().await;
+        helper.create_bucket(&bucket1, REGION).await;
+        helper
+            .create_directory_bucket(&bucket2, EXPRESS_ONE_ZONE_AZ)
+            .await;
+
+        let source_bucket_url = format!("s3://{}", bucket1);
+        let target_bucket_url = format!("s3://{}", bucket2);
+
+        {
+            let args = vec![
+                "s3sync",
+                "--target-profile",
+                "s3sync-e2e-test",
+                "./test_data/e2e_test/case1/",
+                &source_bucket_url,
+            ];
+            let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+            let cancellation_token = create_pipeline_cancellation_token();
+            let mut pipeline = Pipeline::new(config.clone(), cancellation_token).await;
+
+            pipeline.run().await;
+            assert!(!pipeline.has_error());
+
+            let stats = TestHelper::get_stats_count(pipeline.get_stats_receiver());
+            assert_eq!(stats.sync_complete, 5);
+            assert_eq!(stats.checksum_verified, 5);
+            assert_eq!(stats.sync_warning, 0);
+        }
+
+        {
+            let args = vec![
+                "s3sync",
+                "--source-profile",
+                "s3sync-e2e-test",
+                "--target-profile",
+                "s3sync-e2e-test",
+                &source_bucket_url,
+                &target_bucket_url,
+            ];
+
+            let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+            let cancellation_token = create_pipeline_cancellation_token();
+            let mut pipeline = Pipeline::new(config.clone(), cancellation_token).await;
+
+            pipeline.run().await;
+            assert!(!pipeline.has_error());
+
+            let stats = TestHelper::get_stats_count(pipeline.get_stats_receiver());
+            assert_eq!(stats.sync_complete, 5);
+            assert_eq!(stats.e_tag_verified, 0);
+            assert_eq!(stats.checksum_verified, 5);
+            assert_eq!(stats.sync_warning, 0);
+
+            let source = helper.head_object(&bucket1, "data1", None).await;
+            let target = helper.head_object(&bucket2, "data1", None).await;
+            assert!(target.checksum_crc64_nvme().is_some());
+            assert_eq!(source.checksum_crc64_nvme(), target.checksum_crc64_nvme());
+        }
+
+        helper.delete_bucket_with_cascade(&bucket1).await;
+        helper.delete_directory_bucket_with_cascade(&bucket2).await;
+    }
 }
