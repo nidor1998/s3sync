@@ -5,6 +5,7 @@ use aws_sdk_s3::Client;
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::abort_multipart_upload::AbortMultipartUploadOutput;
 use aws_sdk_s3::operation::complete_multipart_upload::CompleteMultipartUploadOutput;
+use aws_sdk_s3::operation::copy_object::CopyObjectError;
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
 use aws_sdk_s3::operation::put_object::PutObjectOutput;
 use aws_sdk_s3::operation::put_object::builders::PutObjectOutputBuilder;
@@ -2157,6 +2158,23 @@ impl UploadManager {
             let copy_source = self
                 .source
                 .generate_copy_source_key(self.source_key.as_ref(), source_version_id.clone());
+            // The source object may have been overwritten after HeadObject. Then the copy is not
+            // the object whose checksum is verified below, so the copy is pinned to the ETag of
+            // HeadObject, like the part copies of a multipart upload, unless
+            // --copy-source-if-match already pins it to the listed ETag.
+            let pinned_source_e_tag = if self.config.disable_multipart_source_if_match {
+                None
+            } else {
+                source_e_tag.clone()
+            };
+            // A 412 to the ETag of --copy-source-if-match fails as before. With --if-match or
+            // --if-none-match, a 412 may also come from the target object, so it is not handled
+            // as a modification of the source object.
+            let pinned_to_head_object = self.copy_source_if_match.is_none()
+                && pinned_source_e_tag.is_some()
+                && self.if_match.is_none()
+                && self.if_none_match.is_none();
+            let copy_source_if_match = self.copy_source_if_match.clone().or(pinned_source_e_tag);
             let copy_object_output = self
                 .client
                 .copy_object()
@@ -2186,11 +2204,12 @@ impl UploadManager {
                 .set_copy_source_sse_customer_key_md5(self.config.source_sse_c_key_md5.clone())
                 .set_acl(upload_metadata.acl)
                 .set_checksum_algorithm(self.config.additional_checksum_algorithm.as_ref().cloned())
-                .set_copy_source_if_match(self.copy_source_if_match.clone())
+                .set_copy_source_if_match(copy_source_if_match)
                 .set_if_match(self.if_match.clone())
                 .set_if_none_match(self.if_none_match.clone())
                 .send()
-                .await?;
+                .await
+                .map_err(|e| map_copy_object_error(&self.source_key, pinned_to_head_object, e))?;
             let _ = self
                 .stats_sender
                 .send_blocking(SyncStatistics::SyncBytes(self.source_total_size));
@@ -2611,6 +2630,27 @@ fn map_upload_part_copy_error(
     e: SdkError<UploadPartCopyError, HttpResponse>,
 ) -> anyhow::Error {
     if pinned_to_first_chunk && e.raw_response().map(|r| r.status().as_u16()) == Some(412) {
+        debug!(
+            source_key = source_key,
+            error = e.to_string(),
+            "the source object has been modified during the transfer (copy-source-if-match failed). \
+             if the source storage always rejects x-amz-copy-source-if-match, \
+             use --disable-multipart-source-if-match."
+        );
+        return anyhow!(S3syncError::SourceObjectModified);
+    }
+
+    anyhow!(e)
+}
+
+// A 412 to a CopyObject pinned to the ETag of HeadObject means that the source object was modified
+// after it was listed. Nothing was copied, so the object is skipped and synced on the next run.
+fn map_copy_object_error(
+    source_key: &str,
+    pinned_to_head_object: bool,
+    e: SdkError<CopyObjectError, HttpResponse>,
+) -> anyhow::Error {
+    if pinned_to_head_object && e.raw_response().map(|r| r.status().as_u16()) == Some(412) {
         debug!(
             source_key = source_key,
             error = e.to_string(),
@@ -3795,6 +3835,150 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert!(requests[0].header("x-amz-copy-source").is_some());
         assert_eq!(requests[0].header("if-match"), None);
+    }
+
+    fn respond_to_copy_object_with_precondition_failed(
+        _request: &RecordedRequest,
+    ) -> (u16, &'static str) {
+        (
+            412,
+            "<Error><Code>PreconditionFailed</Code>\
+             <Message>At least one of the pre-conditions you specified did not hold</Message></Error>",
+        )
+    }
+
+    // Runs a single CopyObject and returns its result with the recorded requests.
+    async fn run_singlepart_server_side_copy(
+        respond: fn(&RecordedRequest) -> (u16, &'static str),
+        extra_args: &[&str],
+        if_match: Option<String>,
+        copy_source_if_match: Option<String>,
+    ) -> (Result<PutObjectOutput>, Vec<RecordedRequest>) {
+        let fake_s3 = FakeS3::start(respond).await;
+        let mut args = vec!["--server-side-copy"];
+        args.extend(extra_args);
+        let config = build_fake_s3_config(&fake_s3, &args);
+        let mut upload_manager = build_fake_s3_upload_manager(config, 4, if_match).await;
+        upload_manager.copy_source_if_match = copy_source_if_match;
+
+        let result = upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(b"data".to_vec()),
+            )
+            .await;
+
+        (result, fake_s3.requests())
+    }
+
+    // The source object may be overwritten between HeadObject and CopyObject, so the copy is
+    // pinned to the ETag of HeadObject.
+    #[tokio::test]
+    async fn singlepart_server_side_copy_pins_copy_to_head_object_e_tag() {
+        init_dummy_tracing_subscriber();
+
+        let (result, requests) =
+            run_singlepart_server_side_copy(respond_to_copy_object, &[], None, None).await;
+
+        result.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].header("x-amz-copy-source-if-match"),
+            Some(FAKE_S3_SOURCE_E_TAG)
+        );
+    }
+
+    #[tokio::test]
+    async fn singlepart_server_side_copy_prefers_copy_source_if_match() {
+        init_dummy_tracing_subscriber();
+
+        let (result, requests) = run_singlepart_server_side_copy(
+            respond_to_copy_object,
+            &[],
+            None,
+            Some(FAKE_S3_TARGET_E_TAG.to_string()),
+        )
+        .await;
+
+        result.unwrap();
+        assert_eq!(
+            requests[0].header("x-amz-copy-source-if-match"),
+            Some(FAKE_S3_TARGET_E_TAG)
+        );
+    }
+
+    #[tokio::test]
+    async fn singlepart_server_side_copy_with_disabled_source_if_match_is_not_pinned() {
+        init_dummy_tracing_subscriber();
+
+        let (result, requests) = run_singlepart_server_side_copy(
+            respond_to_copy_object,
+            &["--disable-multipart-source-if-match"],
+            None,
+            None,
+        )
+        .await;
+
+        result.unwrap();
+        assert_eq!(requests[0].header("x-amz-copy-source-if-match"), None);
+    }
+
+    #[tokio::test]
+    async fn singlepart_server_side_copy_precondition_failed_is_source_object_modified() {
+        init_dummy_tracing_subscriber();
+
+        let (result, requests) = run_singlepart_server_side_copy(
+            respond_to_copy_object_with_precondition_failed,
+            &[],
+            None,
+            None,
+        )
+        .await;
+
+        assert_eq!(requests.len(), 1);
+        assert_source_object_modified(&result.unwrap_err());
+    }
+
+    // A 412 to the listed ETag of --copy-source-if-match fails as before.
+    #[tokio::test]
+    async fn singlepart_server_side_copy_copy_source_if_match_failed_is_not_source_object_modified()
+    {
+        init_dummy_tracing_subscriber();
+
+        let (result, _) = run_singlepart_server_side_copy(
+            respond_to_copy_object_with_precondition_failed,
+            &[],
+            None,
+            Some(FAKE_S3_TARGET_E_TAG.to_string()),
+        )
+        .await;
+
+        let error = result.unwrap_err();
+        assert!(error.downcast_ref::<S3syncError>().is_none(), "{error:?}");
+    }
+
+    // With --if-match, a 412 may come from the target object, so it is not handled as a
+    // modification of the source object.
+    #[tokio::test]
+    async fn singlepart_server_side_copy_precondition_failed_with_if_match_is_not_source_object_modified()
+     {
+        init_dummy_tracing_subscriber();
+
+        let (result, requests) = run_singlepart_server_side_copy(
+            respond_to_copy_object_with_precondition_failed,
+            &["--if-match"],
+            Some(FAKE_S3_TARGET_E_TAG.to_string()),
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            requests[0].header("x-amz-copy-source-if-match"),
+            Some(FAKE_S3_SOURCE_E_TAG)
+        );
+        let error = result.unwrap_err();
+        assert!(error.downcast_ref::<S3syncError>().is_none(), "{error:?}");
     }
 
     // CreateMultipartUpload succeeds, and UploadPart and AbortMultipartUpload fail.

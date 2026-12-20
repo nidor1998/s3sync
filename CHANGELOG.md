@@ -46,6 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead (an error with `--warn-as-error`) and does not fail the whole sync. The upload is already committed at that
   point, so the object in the target storage does not match the source and is not synced on the next run by default:
   it needs a re-sync.
+- With `--server-side-copy`, the `CopyObject` request of an object below the multipart threshold is now sent with
+  `x-amz-copy-source-if-match` of the ETag that `HeadObject` returned, like the `UploadPartCopy` requests of a
+  multipart upload. If the source object has been overwritten in between, it is skipped with a warning (an error with
+  `--warn-as-error`) and synced on the next run, instead of failing the sync with a CRC64NVME mismatch.
+  `--disable-multipart-source-if-match` also disables this, and `--copy-source-if-match` still takes precedence.
 - [Breaking change] The following options are no longer read from environment variables. Their variable names are
   too generic: a shell, a CI system or another tool may set them for an unrelated purpose, which could silently
   change what s3sync does (e.g. `DELETE=true` enabled `--delete`). Set these options on the command line instead.

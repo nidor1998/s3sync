@@ -1776,6 +1776,8 @@ Advanced:
           By default, the ranged GetObject requests for parts 2..N (and the UploadPartCopy requests with
           --server-side-copy) are sent with If-Match (x-amz-copy-source-if-match) of the first chunk's ETag, so
           an object overwritten during the transfer is not spliced from two objects.
+          With --server-side-copy, the CopyObject request of an object below the multipart threshold is pinned
+          to the ETag of its HeadObject in the same way, and this option disables that too.
           A 412 (Precondition Failed) to these requests is treated as a modification of the source object, and
           the object is skipped with a warning. Use this option for S3-compatible storages that do not support
           If-Match on ranged requests (for example, storages that return weak ETags); otherwise, every object
