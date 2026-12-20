@@ -71,7 +71,7 @@ const DEFAULT_DISABLE_TAGGING: bool = false;
 const DEFAULT_SYNC_LATEST_TAGGING: bool = false;
 const DEFAULT_NO_GUESS_MIME_TYPE: bool = false;
 const DEFAULT_SERVER_SIDE_COPY: bool = false;
-const DEFAULT_DISABLE_CHECKSUM: bool = false;
+const DEFAULT_DISABLE_DEFAULT_CHECKSUM: bool = false;
 const DEFAULT_DISABLE_MULTIPART_VERIFY: bool = false;
 const DEFAULT_DISABLE_ETAG_VERIFY: bool = false;
 const DEFAULT_DISABLE_ADDITIONAL_CHECKSUM_VERIFY: bool = false;
@@ -486,7 +486,7 @@ This option cannot be used with SHA1/SHA256/SHA512/MD5/XXHASH128/XXHASH3/XXHASH6
     enable_additional_checksum: bool,
 
     /// Disable default additional checksum(CRC64NVME), this option automatically enabled when source-endpoint-url or target-endpoint-url is specified.
-    #[arg(long, env, default_value_t = DEFAULT_DISABLE_CHECKSUM, help_heading = "Verification")]
+    #[arg(long, env, default_value_t = DEFAULT_DISABLE_DEFAULT_CHECKSUM, help_heading = "Verification")]
     disable_default_checksum: bool,
 
     /// Disable multipart upload verification with ETag/additional checksum.

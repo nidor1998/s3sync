@@ -302,12 +302,6 @@ mod tests {
         assert_eq!(config.additional_checksum_mode, None);
     }
 
-    fn init_dummy_tracing_subscriber() {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter("dummy=trace")
-            .try_init();
-    }
-
     #[tokio::test]
     async fn custom_endpoint_disables_default_checksum_local_to_s3() {
         init_dummy_tracing_subscriber();
@@ -438,5 +432,11 @@ mod tests {
             Some(ChecksumAlgorithm::Sha256)
         );
         assert_eq!(config.additional_checksum_mode, None);
+    }
+
+    fn init_dummy_tracing_subscriber() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("dummy=trace")
+            .try_init();
     }
 }

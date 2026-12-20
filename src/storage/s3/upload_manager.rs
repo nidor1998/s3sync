@@ -688,6 +688,7 @@ impl UploadManager {
             );
 
             if self.config.enable_default_checksum
+                && !source_local_storage
                 && source_checksum_algorithm != Some(ChecksumAlgorithm::Crc64Nvme)
             {
                 source_checksum = None;
@@ -2309,6 +2310,7 @@ impl UploadManager {
             );
 
             if self.config.enable_default_checksum
+                && !source_local_storage
                 && source_checksum_algorithm != Some(ChecksumAlgorithm::Crc64Nvme)
             {
                 source_checksum = None;
