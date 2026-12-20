@@ -162,7 +162,7 @@ In the case of S3 to S3, s3sync simply compares ETags that are calculated by S3.
 With Amazon S3, s3sync also uses an additional checksum (CRC64NVME, full object) by default: it is stored with each
 uploaded object and verified. A CRC64NVME mismatch fails the sync
 (see [Default additional checksum](#Default-additional-checksum)).  
-Optionally, s3sync can also calculate and compare another additional checksum (SHA256/SHA1/CRC32/CRC32C/CRC64NVME/MD5/SHA512/XXHASH128/XXHASH3/XXHASH64) for each
+Optionally, s3sync can also calculate and compare another additional checksum (CRC64NVME/CRC32/CRC32C/SHA1/SHA256/SHA512/MD5/XXHASH64/XXHASH3/XXHASH128) for each
 object.  
 If you want to obtain evidence of the integrity check, you can use `-vv` option to output the verification information.
 
@@ -365,7 +365,7 @@ to calculate ETag.
 
 ### Additional checksum-based incremental transfer
 
-If you use Amazon S3 with additional checksum(SHA256/SHA1/CRC32/CRC32C/CRC64NVME/MD5/SHA512/XXHASH128/XXHASH3/XXHASH64), you can use
+If you use Amazon S3 with additional checksum(CRC64NVME/CRC32/CRC32C/SHA1/SHA256/SHA512/MD5/XXHASH64/XXHASH3/XXHASH128), you can use
 `--check-additional-checksum` option.  
 This option compares the checksum of both source and target objects and transfers only modified objects. It costs
 extra API calls per object.  
@@ -833,7 +833,7 @@ s3sync --delete s3://bucket-name1/prefix s3://bucket-name2/prefix
 s3sync calculates ETag(MD5) for a source object and compares them with the checksums in the target.  
 With Amazon S3, s3sync also uses an additional checksum (CRC64NVME, full object) by default
 (see [Default additional checksum](#Default-additional-checksum)).  
-Optionally, s3sync can also calculate and compare another additional checksum(SHA256/SHA1/CRC32/CRC32C/CRC64NVME/MD5/SHA512/XXHASH128/XXHASH3/XXHASH64) for each
+Optionally, s3sync can also calculate and compare another additional checksum(CRC64NVME/CRC32/CRC32C/SHA1/SHA256/SHA512/MD5/XXHASH64/XXHASH3/XXHASH128) for each
 object.
 
 ETag is not always MD5. If the object is uploaded with multipart upload, ETag is not MD5 digest but the MD5 digest of
