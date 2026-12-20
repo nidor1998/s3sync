@@ -212,7 +212,12 @@ impl ObjectSyncer {
                 // modified object is synced on the next run, unless the modification was only
                 // detected after the upload was committed: then the object in the target storage
                 // is newer than the source, and it needs a re-sync.
-                if let Some(message) = source_object_modified_warning_message(&e) {
+                let hint_disable_source_if_match =
+                    !self.base.source.as_ref().unwrap().is_local_storage()
+                        && !self.base.config.disable_multipart_source_if_match;
+                if let Some(message) =
+                    source_object_modified_warning_message(&e, hint_disable_source_if_match)
+                {
                     self.base
                         .send_stats(SyncWarning {
                             key: key.to_string(),
@@ -1365,7 +1370,9 @@ impl ObjectSyncer {
     async fn handle_put_object_error(&self, key: &str, e: Error) -> Result<()> {
         // The modified-source and force-retry branches of sync_object_with_force_retry() record
         // the warning and emit the event, so do not record it twice.
-        if source_object_modified_warning_message(&e).is_some() || is_force_retryable_error(&e) {
+        if source_object_modified_warning_message(&e, false).is_some()
+            || is_force_retryable_error(&e)
+        {
             return Err(e);
         }
 
@@ -2783,8 +2790,25 @@ fn event_source_version_id(object: &S3syncObject) -> Option<String> {
 /// object is skipped and synced on the next run. A modification that is only detected after the
 /// upload is committed leaves an object in the target storage that does not match the source and
 /// is newer than it, so the next run does not sync it by default.
-fn source_object_modified_warning_message(e: &Error) -> Option<&'static str> {
+///
+/// A source storage that rejects If-Match (x-amz-copy-source-if-match) answers 412 to every pinned
+/// request, which looks like a modification on every run. With `hint_disable_source_if_match`, the
+/// warning for a skipped object names the option that stops pinning. It is for an S3 source
+/// without --disable-multipart-source-if-match.
+fn source_object_modified_warning_message(
+    e: &Error,
+    hint_disable_source_if_match: bool,
+) -> Option<&'static str> {
     if is_source_object_modified_error(e) {
+        if hint_disable_source_if_match {
+            return Some(
+                "the source object was modified after it was listed. skipping. \
+                 it will be synced on the next run. \
+                 if the source storage always rejects If-Match (x-amz-copy-source-if-match), \
+                 use --disable-multipart-source-if-match.",
+            );
+        }
+
         return Some(
             "the source object was modified after it was listed. skipping. \
              it will be synced on the next run.",
@@ -5777,25 +5801,42 @@ mod tests {
 
     #[test]
     fn source_object_modified_warning_message_test() {
-        let skipped =
-            source_object_modified_warning_message(&anyhow!(S3syncError::SourceObjectModified))
-                .unwrap();
+        let skipped = source_object_modified_warning_message(
+            &anyhow!(S3syncError::SourceObjectModified),
+            false,
+        )
+        .unwrap();
         assert!(skipped.contains("it will be synced on the next run"));
+        assert!(!skipped.contains("--disable-multipart-source-if-match"));
+
+        // A storage that rejects the pinned requests is skipped on every run, so the warning
+        // must name the option that stops pinning.
+        let skipped_with_hint = source_object_modified_warning_message(
+            &anyhow!(S3syncError::SourceObjectModified),
+            true,
+        )
+        .unwrap();
+        assert!(skipped_with_hint.contains("it will be synced on the next run"));
+        assert!(skipped_with_hint.contains("--disable-multipart-source-if-match"));
 
         // The upload is already committed, so the message must not promise the next run.
-        let needs_resync = source_object_modified_warning_message(&anyhow!(
-            S3syncError::SourceObjectModifiedDuringUpload
-        ))
+        let needs_resync = source_object_modified_warning_message(
+            &anyhow!(S3syncError::SourceObjectModifiedDuringUpload),
+            true,
+        )
         .unwrap();
         assert!(!needs_resync.contains("skipping"));
         assert!(!needs_resync.contains("it will be synced on the next run"));
         assert!(needs_resync.contains("re-sync"));
 
-        assert!(source_object_modified_warning_message(&anyhow!("other error")).is_none());
+        assert!(!needs_resync.contains("--disable-multipart-source-if-match"));
+
+        assert!(source_object_modified_warning_message(&anyhow!("other error"), true).is_none());
         assert!(
-            source_object_modified_warning_message(&anyhow!(
-                S3syncError::DownloadForceRetryableError
-            ))
+            source_object_modified_warning_message(
+                &anyhow!(S3syncError::DownloadForceRetryableError),
+                true
+            )
             .is_none()
         );
     }
