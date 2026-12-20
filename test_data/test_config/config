@@ -19,3 +19,18 @@ aws_secret_access_key = with_services_secret_access_key
 [services custom-services]
 s3 =
   endpoint_url = https://services.endpoint.local
+
+[profile with_path_style]
+region = eu-west-1
+aws_access_key_id = with_path_style_access_key
+aws_secret_access_key = with_path_style_secret_access_key
+s3 =
+  max_concurrent_requests = 20
+  addressing_style = path
+
+[profile with_virtual_style]
+region = eu-west-1
+aws_access_key_id = with_virtual_style_access_key
+aws_secret_access_key = with_virtual_style_secret_access_key
+s3 =
+  addressing_style = virtual
