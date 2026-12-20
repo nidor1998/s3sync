@@ -1545,6 +1545,12 @@ impl ObjectSyncer {
         source_final_checksum: Option<String>,
         source_checksum_algorithm: Option<&[ChecksumAlgorithm]>,
     ) -> Option<String> {
+        // build_object_checksum() handles such an object as if it had no additional checksum,
+        // so there is no algorithm or object parts to verify its checksum with.
+        if self.skip_composite_checksum(&source_final_checksum) {
+            return None;
+        }
+
         // A local source calculates the checksum with the target algorithm, and a local target
         // calculates the checksum of the file with the source algorithm.
         if self.base.source.as_ref().unwrap().is_local_storage()
@@ -1561,6 +1567,16 @@ impl ObjectSyncer {
         } else {
             None
         }
+    }
+
+    /// Returns whether the checksum of the source object is left unverified because the checksum
+    /// mode was only enabled by default and the checksum is not a full object checksum.
+    ///
+    /// A composite checksum needs the object parts from GetObjectAttributes, which a default
+    /// sync must not require (s3:GetObjectAttributes may not be granted).
+    fn skip_composite_checksum(&self, source_final_checksum: &Option<String>) -> bool {
+        self.base.config.additional_checksum_mode_by_default
+            && !is_full_object_checksum(source_final_checksum)
     }
 
     /// Returns the algorithm that the final checksum of an S3 source object is read with.
@@ -1900,11 +1916,8 @@ impl ObjectSyncer {
         };
 
         // If the checksum mode was only enabled by default, only a full object checksum is
-        // verified. A composite checksum needs the object parts from GetObjectAttributes, which
-        // a default sync must not require (s3:GetObjectAttributes may not be granted), so it is
-        // handled as if the object had no additional checksum.
-        let skip_composite_checksum = self.base.config.additional_checksum_mode_by_default
-            && !is_full_object_checksum(&final_checksum);
+        // verified: a composite checksum is handled as if the object had no additional checksum.
+        let skip_composite_checksum = self.skip_composite_checksum(&final_checksum);
         let additional_checksum_algorithm = if skip_composite_checksum {
             None
         } else {
@@ -4818,6 +4831,55 @@ mod tests {
         assert_eq!(
             syncer.source_checksum_to_verify(checksum.clone(), None),
             checksum
+        );
+    }
+
+    // With the checksum mode enabled only by default, build_object_checksum() handles an object
+    // with a composite checksum as if it had no additional checksum, so there must be no source
+    // checksum to verify either: a local target would look for the algorithm of that checksum.
+    #[tokio::test]
+    async fn source_checksum_to_verify_skips_composite_checksum_with_mode_enabled_by_default() {
+        init_dummy_tracing_subscriber();
+
+        let composite_checksum = Some("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=-2".to_string());
+        let full_object_checksum = Some("ZfX5vT9m/o8=".to_string());
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_path: &'static str =
+            Box::leak(format!("{}/", target_dir.path().to_str().unwrap()).into_boxed_str());
+
+        let config = build_checksum_test_config(&["s3://source-bucket", target_path]);
+        assert!(config.additional_checksum_mode_by_default);
+        let syncer = build_local_object_syncer(config, None).await;
+        assert_eq!(
+            syncer.source_checksum_to_verify(
+                composite_checksum.clone(),
+                Some(&[ChecksumAlgorithm::Sha256])
+            ),
+            None
+        );
+        assert_eq!(
+            syncer.source_checksum_to_verify(
+                full_object_checksum.clone(),
+                Some(&[ChecksumAlgorithm::Crc64Nvme])
+            ),
+            full_object_checksum
+        );
+
+        // With --enable-additional-checksum, a composite checksum is still verified.
+        let config = build_checksum_test_config(&[
+            "--enable-additional-checksum",
+            "s3://source-bucket",
+            target_path,
+        ]);
+        assert!(!config.additional_checksum_mode_by_default);
+        let syncer = build_local_object_syncer(config, None).await;
+        assert_eq!(
+            syncer.source_checksum_to_verify(
+                composite_checksum.clone(),
+                Some(&[ChecksumAlgorithm::Sha256])
+            ),
+            composite_checksum
         );
     }
 
