@@ -42,7 +42,8 @@ use crate::types::event_callback::{EventData, EventType};
 use crate::types::preprocess_callback::{UploadMetadata, is_callback_cancelled};
 use crate::types::token::PipelineCancellationToken;
 use crate::types::{
-    S3SYNC_ORIGIN_LAST_MODIFIED_METADATA_KEY, S3SYNC_ORIGIN_VERSION_ID_METADATA_KEY, SyncStatistics,
+    S3SYNC_ORIGIN_LAST_MODIFIED_METADATA_KEY, S3SYNC_ORIGIN_VERSION_ID_METADATA_KEY,
+    SseCustomerKey, SyncStatistics,
 };
 
 const MISMATCH_WARNING_WITH_HELP: &str = "mismatch. object in the target storage may be corrupted. \
@@ -2340,6 +2341,44 @@ impl UploadManager {
         Ok(put_object_output)
     }
 
+    /// Returns whether the local source file is no longer the file that was read for the upload:
+    /// its last modified time or its size has changed, or it cannot be found anymore.
+    ///
+    /// A modification that keeps both the last modified time and the size is not detected.
+    async fn is_local_source_modified(
+        &self,
+        source_last_modified: Option<DateTime>,
+        source_content_length: u64,
+    ) -> bool {
+        let head_object_result = self
+            .source
+            .head_object(
+                &self.source_key,
+                None,
+                None,
+                None,
+                None,
+                SseCustomerKey { key: None },
+                None,
+            )
+            .await;
+
+        match head_object_result {
+            Ok(head_object_output) => {
+                head_object_output.last_modified().copied() != source_last_modified
+                    || head_object_output.content_length() != Some(source_content_length as i64)
+            }
+            Err(e) => {
+                debug!(
+                    key = &self.source_key,
+                    error = e.to_string(),
+                    "failed to get the state of the local source file. it is handled as modified."
+                );
+                true
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn validate_checksum(
         &mut self,
@@ -2461,6 +2500,29 @@ impl UploadManager {
                     {
                         event_data.event_type = EventType::SYNC_CHECKSUM_MISMATCH;
                         self.config.event_manager.trigger_event(event_data).await;
+
+                        // The checksum of a local file is calculated before its body is read
+                        // for the upload, so the file may have been modified in between. If
+                        // it was, it is skipped like any other source object modified during
+                        // the transfer, and does not fail the whole sync.
+                        if !source_remote_storage
+                            && self
+                                .is_local_source_modified(
+                                    source_last_modified,
+                                    source_content_length,
+                                )
+                                .await
+                        {
+                            warn!(
+                                key = &key,
+                                additional_checksum_algorithm = additional_checksum_algorithm,
+                                target_checksum = target_checksum,
+                                source_checksum = source_checksum,
+                                "full object checksum(CRC64NVME) mismatch. \
+                                 the source file was modified during the transfer."
+                            );
+                            return Err(anyhow!(S3syncError::SourceObjectModified));
+                        }
 
                         return Err(anyhow!(format!(
                             "full object checksum(CRC64NVME) mismatch: key={key}, algorithm={additional_checksum_algorithm}, target checksum={target_checksum}, source checksum={source_checksum}. file in the target storage may be corrupted."
@@ -3421,6 +3483,185 @@ mod tests {
 
         assert!(fake_s3.requests().is_empty());
         upload_manager.has_warning.load(Ordering::SeqCst)
+    }
+
+    const LOCAL_SOURCE_BODY: &[u8] = b"data";
+
+    // Validates a CRC64NVME checksum mismatch of an object from an S3 source and returns the error.
+    async fn validate_crc64nvme_checksum_mismatch_with_remote_source() -> anyhow::Error {
+        let fake_s3 = FakeS3::start(|_| (500, "")).await;
+        let config =
+            build_fake_s3_config(&fake_s3, &["--additional-checksum-algorithm", "CRC64NVME"]);
+        let mut upload_manager = build_fake_s3_upload_manager(config, 1024, None).await;
+
+        let error = upload_manager
+            .validate_checksum(
+                "key",
+                Some("ZfX5vT9m/o8=".to_string()),
+                Some("AAAAAAAAAAA=".to_string()),
+                &Some("\"0123456789abcdef0123456789abcdef\"".to_string()),
+                &Some("\"0123456789abcdef0123456789abcdef\"".to_string()),
+                true,
+                None,
+                None,
+                None,
+                1024,
+                1024,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(fake_s3.requests().is_empty());
+        error
+    }
+
+    // Validates a CRC64NVME checksum mismatch of a local file and returns the error.
+    //
+    // The file was read for the upload with the size and the last modified time that
+    // `source_state` returns for the file as it is now, and `modify_source` runs before the
+    // validation, like a modification during the transfer.
+    async fn validate_crc64nvme_checksum_mismatch_with_local_source(
+        source_state: impl FnOnce(&std::path::Path) -> (DateTime, u64),
+        modify_source: impl FnOnce(&std::path::Path),
+    ) -> anyhow::Error {
+        let fake_s3 = FakeS3::start(|_| (500, "")).await;
+        let config =
+            build_fake_s3_config(&fake_s3, &["--additional-checksum-algorithm", "CRC64NVME"]);
+
+        let source_dir = tempfile::tempdir().unwrap();
+        let source_path = source_dir.path().join("source-key");
+        std::fs::write(&source_path, LOCAL_SOURCE_BODY).unwrap();
+        let (source_last_modified, source_size) = source_state(&source_path);
+
+        let mut upload_manager =
+            build_fake_s3_upload_manager(config.clone(), source_size, None).await;
+        let (stats_sender, _) = async_channel::unbounded();
+        upload_manager.source = crate::storage::local::LocalStorageFactory::create(
+            config,
+            // A key is appended to the path of the storage as it is.
+            crate::types::StoragePath::Local(source_dir.path().join("")),
+            crate::types::token::create_pipeline_cancellation_token(),
+            stats_sender,
+            None,
+            None,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+
+        modify_source(&source_path);
+
+        let error = upload_manager
+            .validate_checksum(
+                "key",
+                Some("ZfX5vT9m/o8=".to_string()),
+                Some("AAAAAAAAAAA=".to_string()),
+                &None,
+                &Some("\"0123456789abcdef0123456789abcdef\"".to_string()),
+                false,
+                None,
+                None,
+                Some(source_last_modified),
+                source_size,
+                source_size,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(fake_s3.requests().is_empty());
+        error
+    }
+
+    fn current_local_source_state(path: &std::path::Path) -> (DateTime, u64) {
+        let metadata = std::fs::metadata(path).unwrap();
+        (DateTime::from(metadata.modified().unwrap()), metadata.len())
+    }
+
+    fn assert_crc64nvme_checksum_mismatch(error: &anyhow::Error) {
+        assert!(!crate::types::error::is_source_object_modified_error(error));
+        assert!(
+            error
+                .to_string()
+                .contains("full object checksum(CRC64NVME) mismatch"),
+            "{error:?}"
+        );
+    }
+
+    // The checksum of a local file is calculated before its body is read for the upload. If the
+    // file has another last modified time after a mismatch, it was modified in between, so it is
+    // skipped like any other source object modified during the transfer.
+    #[tokio::test]
+    async fn validate_checksum_crc64nvme_mismatch_with_modified_local_source_is_skipped() {
+        init_dummy_tracing_subscriber();
+
+        let error = validate_crc64nvme_checksum_mismatch_with_local_source(
+            current_local_source_state,
+            |path| {
+                let file = std::fs::File::options().write(true).open(path).unwrap();
+                file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+                    .unwrap();
+            },
+        )
+        .await;
+
+        assert_source_object_modified(&error);
+    }
+
+    #[tokio::test]
+    async fn validate_checksum_crc64nvme_mismatch_with_resized_local_source_is_skipped() {
+        init_dummy_tracing_subscriber();
+
+        // The last modified time is restored, so only the size shows the modification.
+        let error = validate_crc64nvme_checksum_mismatch_with_local_source(
+            current_local_source_state,
+            |path| {
+                let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+                std::fs::write(path, b"data5").unwrap();
+                let file = std::fs::File::options().write(true).open(path).unwrap();
+                file.set_modified(modified).unwrap();
+            },
+        )
+        .await;
+
+        assert_source_object_modified(&error);
+    }
+
+    #[tokio::test]
+    async fn validate_checksum_crc64nvme_mismatch_with_removed_local_source_is_skipped() {
+        init_dummy_tracing_subscriber();
+
+        let error = validate_crc64nvme_checksum_mismatch_with_local_source(
+            current_local_source_state,
+            |path| std::fs::remove_file(path).unwrap(),
+        )
+        .await;
+
+        assert_source_object_modified(&error);
+    }
+
+    // Nothing shows that the file was modified, so the mismatch fails the sync.
+    #[tokio::test]
+    async fn validate_checksum_crc64nvme_mismatch_with_unmodified_local_source_is_error() {
+        init_dummy_tracing_subscriber();
+
+        let error = validate_crc64nvme_checksum_mismatch_with_local_source(
+            current_local_source_state,
+            |_| {},
+        )
+        .await;
+
+        assert_crc64nvme_checksum_mismatch(&error);
+    }
+
+    #[tokio::test]
+    async fn validate_checksum_crc64nvme_mismatch_with_remote_source_is_error() {
+        init_dummy_tracing_subscriber();
+
+        let error = validate_crc64nvme_checksum_mismatch_with_remote_source().await;
+
+        assert_crc64nvme_checksum_mismatch(&error);
     }
 
     fn enable_checksum_mode_by_default(config: &mut Config) {
