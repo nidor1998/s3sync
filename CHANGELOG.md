@@ -48,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it needs a re-sync.
 - `--disable-additional-checksum-verify` no longer requires `--additional-checksum-algorithm`, so that it can be used
   with the default additional checksum: the object is uploaded with CRC64NVME, but the checksum is not verified.
+  It also disables the additional checksum verification of a downloaded file (S3 to Local).
 - With `--server-side-copy`, the `CopyObject` request of an object below the multipart threshold is now sent with
   `x-amz-copy-source-if-match` of the ETag that `HeadObject` returned, like the `UploadPartCopy` requests of a
   multipart upload. If the source object has been overwritten in between, it is skipped with a warning (an error with

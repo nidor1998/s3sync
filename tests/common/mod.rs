@@ -56,6 +56,7 @@ pub const LARGE_FILE_PATH_WITH_SPECIAL_CHARACTERS: &str =
 pub const LARGE_FILE_PATH_CASE2: &str = "./playground/large_data_e2e_test_case2/large_file";
 pub const LARGE_FILE_PATH_CASE3: &str = "./playground/large_data_e2e_test_case3/large_file";
 pub const LARGE_FILE_DIR: &str = "./playground/large_data_e2e_test/";
+const FIXTURE_TEMP_DIR: &str = "./playground/fixture_tmp/";
 pub const LARGE_FILE_DIR_CASE2: &str = "./playground/large_data_e2e_test_case2/";
 pub const LARGE_FILE_DIR_CASE3: &str = "./playground/large_data_e2e_test_case3/";
 pub const LARGE_FILE_WITH_SPECIAL_CHARS_DIR: &str = "./playground/large_data_special_chars/";
@@ -2634,7 +2635,19 @@ impl TestHelper {
         std::fs::create_dir_all(LARGE_FILE_DIR).unwrap();
 
         let data = vec![0_u8; LARGE_FILE_SIZE];
-        std::fs::write(LARGE_FILE_PATH, data.as_slice()).unwrap();
+        Self::write_fixture_atomically(LARGE_FILE_PATH, data.as_slice());
+    }
+
+    /// Writes a shared fixture so that a test running in parallel never sees a partially
+    /// written file: the data is written to a temporary file and renamed into place.
+    /// The temporary file is created outside the fixture directory, because that directory
+    /// is synced by other tests.
+    fn write_fixture_atomically(path: &str, data: &[u8]) {
+        std::fs::create_dir_all(FIXTURE_TEMP_DIR).unwrap();
+
+        let temp_path = PathBuf::from(FIXTURE_TEMP_DIR).join(Uuid::new_v4().to_string());
+        std::fs::write(&temp_path, data).unwrap();
+        std::fs::rename(&temp_path, path).unwrap();
     }
 
     pub fn create_large_file_with_special_characters() {
@@ -2645,7 +2658,7 @@ impl TestHelper {
         std::fs::create_dir_all(LARGE_FILE_WITH_SPECIAL_CHARS_DIR).unwrap();
 
         let data = vec![0_u8; LARGE_FILE_SIZE];
-        std::fs::write(LARGE_FILE_PATH_WITH_SPECIAL_CHARACTERS, data.as_slice()).unwrap();
+        Self::write_fixture_atomically(LARGE_FILE_PATH_WITH_SPECIAL_CHARACTERS, data.as_slice());
     }
 
     pub fn create_large_file_for_preprocess_test() {
@@ -2658,8 +2671,8 @@ impl TestHelper {
         std::fs::create_dir_all(LARGE_FILE_DIR_FOR_PREPROCESS_TEST).unwrap();
 
         let data = vec![0_u8; LARGE_FILE_SIZE];
-        std::fs::write(LARGE_FILE_PATH_1_FOR_PREPROCESS_TEST, data.as_slice()).unwrap();
-        std::fs::write(LARGE_FILE_PATH_2_FOR_PREPROCESS_TEST, data.as_slice()).unwrap();
+        Self::write_fixture_atomically(LARGE_FILE_PATH_1_FOR_PREPROCESS_TEST, data.as_slice());
+        Self::write_fixture_atomically(LARGE_FILE_PATH_2_FOR_PREPROCESS_TEST, data.as_slice());
     }
 
     pub fn create_case3_large_file() {
@@ -2698,7 +2711,7 @@ impl TestHelper {
         std::fs::create_dir_all(NOT_FOUND_TEST_DIR).unwrap();
 
         let data = vec![0_u8; 1];
-        std::fs::write(NOT_FOUND_TEST_FILE, data.as_slice()).unwrap();
+        Self::write_fixture_atomically(NOT_FOUND_TEST_FILE, data.as_slice());
     }
 
     pub fn create_large_file_case2() {
@@ -2709,7 +2722,7 @@ impl TestHelper {
         std::fs::create_dir_all(LARGE_FILE_DIR_CASE2).unwrap();
 
         let data = vec![1_u8; LARGE_FILE_SIZE];
-        std::fs::write(LARGE_FILE_PATH_CASE2, data.as_slice()).unwrap();
+        Self::write_fixture_atomically(LARGE_FILE_PATH_CASE2, data.as_slice());
     }
 
     pub fn create_8mib_file() {
@@ -2720,7 +2733,7 @@ impl TestHelper {
         std::fs::create_dir_all(TEST_8MIB_FILE_DIR).unwrap();
 
         let data = vec![0_u8; TEST_FILE_SIZE_8MIB];
-        std::fs::write(TEST_8MIB_FILE_PATH, data.as_slice()).unwrap();
+        Self::write_fixture_atomically(TEST_8MIB_FILE_PATH, data.as_slice());
     }
 
     pub fn touch_file(path: &str, add_sec: i64) {

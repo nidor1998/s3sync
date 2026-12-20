@@ -590,7 +590,11 @@ impl LocalStorage {
         // Since aws-sdk-s3 1.69.0, the checksum mode is always enabled,
         // and cannot be disabled(maybe).
         // So, s3sync check the checksum mode is enabled by the user.
-        if self.config.additional_checksum_mode.is_none() {
+        // --disable-additional-checksum-verify also disables the verification of a downloaded
+        // file, which the default additional checksum would otherwise run.
+        if self.config.additional_checksum_mode.is_none()
+            || self.config.disable_additional_checksum_verify
+        {
             return Ok(());
         }
 
@@ -7172,6 +7176,107 @@ mod tests {
             .unwrap();
 
         assert!(has_warning.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn verify_local_file_skips_additional_checksum_with_disable_additional_checksum_verify() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_path = format!("{}/", target_dir.path().to_str().unwrap());
+        let real_path = target_dir.path().join("data1");
+        std::fs::write(&real_path, b"data12").unwrap();
+
+        // The default additional checksum enables the checksum mode of the S3 source.
+        let args = vec![
+            "s3sync",
+            "--source-access-key",
+            "dummy_access_key",
+            "--source-secret-access-key",
+            "dummy_secret_access_key",
+            "--disable-additional-checksum-verify",
+            "s3://dummy-bucket",
+            target_path.as_str(),
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        assert!(config.additional_checksum_mode.is_some());
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let storage = build_local_storage_struct(
+            &config,
+            create_pipeline_cancellation_token(),
+            has_warning.clone(),
+        );
+
+        // source_express_onezone_storage = true skips the e_tag verification.
+        // Without --disable-additional-checksum-verify, this CRC64NVME mismatch is an error.
+        storage
+            .verify_local_file(
+                "data1",
+                None,
+                &None,
+                &None,
+                6,
+                Some("invalidchecksum".to_string()),
+                Some(ChecksumAlgorithm::Crc64Nvme),
+                &real_path,
+                None,
+                6,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(!has_warning.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn verify_local_file_default_checksum_crc64nvme_mismatch_error() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_path = format!("{}/", target_dir.path().to_str().unwrap());
+        let real_path = target_dir.path().join("data1");
+        std::fs::write(&real_path, b"data12").unwrap();
+
+        let args = vec![
+            "s3sync",
+            "--source-access-key",
+            "dummy_access_key",
+            "--source-secret-access-key",
+            "dummy_secret_access_key",
+            "s3://dummy-bucket",
+            target_path.as_str(),
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let storage = build_local_storage_struct(
+            &config,
+            create_pipeline_cancellation_token(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let result = storage
+            .verify_local_file(
+                "data1",
+                None,
+                &None,
+                &None,
+                6,
+                Some("invalidchecksum".to_string()),
+                Some(ChecksumAlgorithm::Crc64Nvme),
+                &real_path,
+                None,
+                6,
+                true,
+                None,
+                None,
+            )
+            .await;
+
+        assert!(result.is_err());
     }
 
     #[cfg(target_family = "unix")]

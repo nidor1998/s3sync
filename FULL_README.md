@@ -893,8 +893,11 @@ affected.
 
 If the CRC64NVME checksums do not match, the sync fails with an error, instead of a warning. This also applies when
 CRC64NVME is specified explicitly with `--additional-checksum-algorithm CRC64NVME`. The exception is a local source
-file that was modified during the transfer (its modification time or size has changed): it is skipped with a warning,
-like any other source object modified during the transfer.
+file that was modified during the transfer (its modification time or size has changed): it is reported with a warning
+(an error with `--warn-as-error`) and does not fail the whole sync.  
+Unlike a source object whose modification is detected before the upload, the upload is already committed at that
+point: the object in the target storage does not match the source, and it is not synced on the next run by default.
+It needs a re-sync, for example with `--remove-modified-filter`.
 
 The default additional checksum is not used in the following cases.
 
@@ -1362,7 +1365,9 @@ In this case, you can disable the verification with this option, while keeping t
 object.
 
 This option can be used without `--additional-checksum-algorithm`: the object is then uploaded with the default
-additional checksum (CRC64NVME), which is not verified.
+additional checksum (CRC64NVME), which is not verified.  
+It also disables the additional checksum verification of a downloaded file (S3 to Local). ETag verification is not
+affected.
 
 ### --disable-multipart-source-if-match
 
