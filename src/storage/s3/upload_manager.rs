@@ -1890,7 +1890,12 @@ impl UploadManager {
         let source_last_modified = get_object_output.last_modified().copied();
 
         let full_object_checksum = self.config.full_object_checksum;
-        let source_checksum_algorithm = get_additional_checksum_algorithm(&get_object_output);
+        // A ranged GetObject of the first chunk carries no checksum of the whole object, so the
+        // algorithm the source checksum was read with comes first, like in multipart_upload().
+        let source_checksum_algorithm = self
+            .source_additional_checksum_algorithm
+            .clone()
+            .or_else(|| get_additional_checksum_algorithm(&get_object_output));
 
         let buffer = if !self.config.server_side_copy {
             // The source object may have been overwritten after it was listed. Then the body is
@@ -3744,6 +3749,52 @@ mod tests {
         assert_source_object_modified(&error);
         // Nothing has been uploaded.
         assert!(fake_s3.requests().is_empty());
+    }
+
+    // A ranged GetObject of the first chunk carries no checksum of the whole object, so the
+    // algorithm of the source checksum must not be read from its headers: the source checksum,
+    // which was read with HeadObject, would be dropped, and the verification silently skipped.
+    #[tokio::test]
+    async fn singlepart_upload_verifies_default_checksum_when_first_chunk_has_no_checksum() {
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start_with(|_| {
+            FakeResponse::xml(200, "")
+                .with_header("ETag", FAKE_S3_TARGET_E_TAG)
+                .with_header("x-amz-checksum-crc64nvme", "AAAAAAAAAAA=")
+        })
+        .await;
+        // The fake endpoint turns the defaults off, so the state of a default sync is set directly.
+        let mut config = build_fake_s3_config(
+            &fake_s3,
+            &[
+                "--additional-checksum-algorithm",
+                "CRC64NVME",
+                "--disable-etag-verify",
+            ],
+        );
+        enable_checksum_mode_by_default(&mut config);
+        config.enable_default_checksum = true;
+
+        let mut upload_manager = build_fake_s3_upload_manager(config, 4, None).await;
+        upload_manager.source_additional_checksum = Some("ZfX5vT9m/o8=".to_string());
+        upload_manager.source_additional_checksum_algorithm = Some(ChecksumAlgorithm::Crc64Nvme);
+
+        let error = upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(b"data".to_vec()),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("full object checksum(CRC64NVME) mismatch"),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
