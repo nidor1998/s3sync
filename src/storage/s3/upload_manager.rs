@@ -3926,7 +3926,8 @@ mod tests {
 
     #[tokio::test]
     async fn singlepart_server_side_copy_precondition_failed_is_source_object_modified() {
-        init_dummy_tracing_subscriber();
+        // The log is enabled so that the hint of the debug log is evaluated.
+        let _guard = set_trace_subscriber();
 
         let (result, requests) = run_singlepart_server_side_copy(
             respond_to_copy_object_with_precondition_failed,
@@ -4794,7 +4795,8 @@ mod tests {
 
     #[tokio::test]
     async fn multipart_server_side_copy_part_precondition_failed_is_source_object_modified() {
-        init_dummy_tracing_subscriber();
+        // The log is enabled so that the hint of the debug log is evaluated.
+        let _guard = set_trace_subscriber();
 
         for (result, part_copies) in run_multipart_server_side_copy(
             respond_to_upload_part_copy_with_precondition_failed,
@@ -5129,6 +5131,16 @@ mod tests {
         assert!(message.contains("source_total_size = 4"), "{message}");
         assert!(message.contains("first object part size = 3"), "{message}");
         assert!(fake_s3.requests().is_empty());
+    }
+
+    // Enables the log on the current thread, so that the fields of the log records are evaluated.
+    fn set_trace_subscriber() -> tracing::subscriber::DefaultGuard {
+        init_dummy_tracing_subscriber();
+        let scoped_subscriber = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::try_new("s3sync=trace").unwrap())
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::set_default(scoped_subscriber)
     }
 
     fn init_dummy_tracing_subscriber() {

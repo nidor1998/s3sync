@@ -2273,7 +2273,8 @@ mod tests {
     async fn get_object_if_match_failed_is_source_object_modified() {
         use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
 
-        init_dummy_tracing_subscriber();
+        // The log is enabled so that the hint of the debug log is evaluated.
+        let _guard = set_trace_subscriber();
 
         let fake_s3 = FakeS3::start_with(|_| {
             FakeResponse::xml(
@@ -3003,6 +3004,16 @@ mod tests {
         S3Storage::send_object_versions_with_sort(&sender, &mut object_versions)
             .await
             .unwrap();
+    }
+
+    // Enables the log on the current thread, so that the fields of the log records are evaluated.
+    fn set_trace_subscriber() -> tracing::subscriber::DefaultGuard {
+        init_dummy_tracing_subscriber();
+        let scoped_subscriber = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::try_new("s3sync=trace").unwrap())
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::set_default(scoped_subscriber)
     }
 
     fn init_dummy_tracing_subscriber() {

@@ -1462,6 +1462,7 @@ mod tests {
             .set_content_length(Some(6))
             .last_modified(DateTime::from_secs(last_modified_secs))
             .e_tag("e_tag")
+            .version_id("target-version-id")
             .build()
     }
 
@@ -2055,6 +2056,7 @@ mod tests {
             .set_content_length(Some(content_length))
             .last_modified(DateTime::from_secs(1))
             .e_tag("e_tag")
+            .version_id("target-version-id")
             .checksum_crc64_nvme(TEST_OBJECT_CHECKSUM)
             .build()
     }
@@ -2187,6 +2189,104 @@ mod tests {
         init_dummy_tracing_subscriber();
 
         // The local -> S3 path computes the source checksum from the local file itself.
+        let context = create_size_mismatch_test_context().await;
+
+        assert!(
+            context
+                .diff_detector
+                .is_source_local_checksum_different_from_target_s3(
+                    "6byte.dat",
+                    &build_target_head_object_output(5),
+                )
+                .await
+                .unwrap()
+        );
+        assert_size_mismatch_reported(&context);
+    }
+
+    fn set_trace_subscriber() -> tracing::subscriber::DefaultGuard {
+        init_dummy_tracing_subscriber();
+        let scoped_subscriber = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::try_new("s3sync=trace").unwrap())
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::set_default(scoped_subscriber)
+    }
+
+    // The size mismatch tests below enable the log, with and without --report-sync-status, so
+    // that the fields of the warning and the sync report record are evaluated.
+    #[tokio::test]
+    async fn are_different_checksums_same_checksum_different_size_with_tracing() {
+        let _guard = set_trace_subscriber();
+
+        let mut context = create_size_mismatch_test_context().await;
+        let head_target_object_output = build_target_head_object_output(5);
+
+        assert!(
+            context
+                .diff_detector
+                .are_different_checksums(
+                    "6byte.dat",
+                    Some("source-version-id".to_string()),
+                    &head_target_object_output,
+                )
+                .await
+                .unwrap()
+        );
+        assert_size_mismatch_reported(&context);
+
+        // Without --report-sync-status, the object is still different, but nothing is reported.
+        context.diff_detector.config.report_sync_status = false;
+        assert!(
+            context
+                .diff_detector
+                .are_different_checksums("6byte.dat", None, &head_target_object_output)
+                .await
+                .unwrap()
+        );
+        assert_size_mismatch_reported(&context);
+    }
+
+    #[tokio::test]
+    async fn is_target_local_checksum_same_checksum_different_size_with_tracing() {
+        let _guard = set_trace_subscriber();
+
+        let mut context = create_size_mismatch_test_context().await;
+        let head_target_object_output = build_target_head_object_output(5);
+
+        assert!(
+            context
+                .diff_detector
+                .is_target_local_checksum_different_from_source_s3(
+                    "6byte.dat",
+                    Some("source-version-id".to_string()),
+                    &head_target_object_output,
+                )
+                .await
+                .unwrap()
+        );
+        assert_size_mismatch_reported(&context);
+
+        // Without --report-sync-status, the object is still different, but nothing is reported.
+        context.diff_detector.config.report_sync_status = false;
+        assert!(
+            context
+                .diff_detector
+                .is_target_local_checksum_different_from_source_s3(
+                    "6byte.dat",
+                    None,
+                    &head_target_object_output,
+                )
+                .await
+                .unwrap()
+        );
+        assert_size_mismatch_reported(&context);
+    }
+
+    #[tokio::test]
+    async fn is_source_local_checksum_same_checksum_different_size_report_with_tracing() {
+        let _guard = set_trace_subscriber();
+
         let context = create_size_mismatch_test_context().await;
 
         assert!(
