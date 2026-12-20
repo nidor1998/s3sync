@@ -1933,6 +1933,165 @@ mod tests {
     }
 
     #[test]
+    fn get_additional_checksum_algorithm_none_test() {
+        init_dummy_tracing_subscriber();
+
+        assert_eq!(
+            get_additional_checksum_algorithm(&GetObjectOutput::builder().build()),
+            None
+        );
+
+        // Other attributes of the object do not make an additional checksum.
+        let get_object_output = GetObjectOutput::builder()
+            .e_tag("\"0123456789abcdef0123456789abcdef\"")
+            .content_length(1024)
+            .checksum_type(aws_sdk_s3::types::ChecksumType::FullObject)
+            .build();
+        assert_eq!(get_additional_checksum_algorithm(&get_object_output), None);
+    }
+
+    #[test]
+    fn get_additional_checksum_algorithm_single_algorithm_test() {
+        init_dummy_tracing_subscriber();
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_crc64_nvme("checksum")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Crc64Nvme)
+        );
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_sha512("checksum")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Sha512)
+        );
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_sha256("checksum")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Sha256)
+        );
+
+        let get_object_output = GetObjectOutput::builder().checksum_sha1("checksum").build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Sha1)
+        );
+
+        let get_object_output = GetObjectOutput::builder().checksum_md5("checksum").build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Md5)
+        );
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_crc32("checksum")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Crc32)
+        );
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_crc32_c("checksum")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Crc32C)
+        );
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_xxhash64("checksum")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Xxhash64)
+        );
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_xxhash3("checksum")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Xxhash3)
+        );
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_xxhash128("checksum")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Xxhash128)
+        );
+    }
+
+    // A composite checksum is reported with its algorithm, like a full object checksum.
+    #[test]
+    fn get_additional_checksum_algorithm_composite_checksum_test() {
+        init_dummy_tracing_subscriber();
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_sha256("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=-2")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Sha256)
+        );
+    }
+
+    // Multiple checksum algorithms are not supported: only one algorithm is returned, in the
+    // order CRC64NVME, SHA512, SHA256, SHA1, MD5, CRC32, CRC32C, XXHASH64, XXHASH3, XXHASH128.
+    #[test]
+    fn get_additional_checksum_algorithm_precedence_test() {
+        init_dummy_tracing_subscriber();
+
+        let expected_order = [
+            ChecksumAlgorithm::Crc64Nvme,
+            ChecksumAlgorithm::Sha512,
+            ChecksumAlgorithm::Sha256,
+            ChecksumAlgorithm::Sha1,
+            ChecksumAlgorithm::Md5,
+            ChecksumAlgorithm::Crc32,
+            ChecksumAlgorithm::Crc32C,
+            ChecksumAlgorithm::Xxhash64,
+            ChecksumAlgorithm::Xxhash3,
+            ChecksumAlgorithm::Xxhash128,
+        ];
+
+        // The object has the checksums of the algorithms from `first` on, so `first` wins.
+        for (first, expected) in expected_order.iter().enumerate() {
+            let mut builder = GetObjectOutput::builder();
+            for algorithm in &expected_order[first..] {
+                let checksum = Some("checksum".to_string());
+                builder = match algorithm {
+                    ChecksumAlgorithm::Crc64Nvme => builder.set_checksum_crc64_nvme(checksum),
+                    ChecksumAlgorithm::Sha512 => builder.set_checksum_sha512(checksum),
+                    ChecksumAlgorithm::Sha256 => builder.set_checksum_sha256(checksum),
+                    ChecksumAlgorithm::Sha1 => builder.set_checksum_sha1(checksum),
+                    ChecksumAlgorithm::Md5 => builder.set_checksum_md5(checksum),
+                    ChecksumAlgorithm::Crc32 => builder.set_checksum_crc32(checksum),
+                    ChecksumAlgorithm::Crc32C => builder.set_checksum_crc32_c(checksum),
+                    ChecksumAlgorithm::Xxhash64 => builder.set_checksum_xxhash64(checksum),
+                    ChecksumAlgorithm::Xxhash3 => builder.set_checksum_xxhash3(checksum),
+                    ChecksumAlgorithm::Xxhash128 => builder.set_checksum_xxhash128(checksum),
+                    _ => unreachable!(),
+                };
+            }
+
+            assert_eq!(
+                get_additional_checksum_algorithm(&builder.build()),
+                Some(expected.clone())
+            );
+        }
+    }
+
+    #[test]
     fn get_annotation_checksum_algorithm_test() {
         init_dummy_tracing_subscriber();
 
