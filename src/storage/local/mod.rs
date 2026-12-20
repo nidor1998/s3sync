@@ -649,6 +649,12 @@ impl LocalStorage {
                 event_data.target_checksum = Some(target_final_checksum.clone());
                 self.config.event_manager.trigger_event(event_data).await;
 
+                if source_checksum_algorithm == Some(ChecksumAlgorithm::Crc64Nvme) {
+                    return Err(anyhow!(format!(
+                        "full object checksum(CRC64NVME) mismatch: key={key}, algorithm={additional_checksum_algorithm}, target checksum={target_final_checksum}, source checksum={source_final_checksum}. file in the target storage may be corrupted."
+                    )));
+                }
+
                 warn!(
                     key = key,
                     additional_checksum_algorithm = additional_checksum_algorithm,

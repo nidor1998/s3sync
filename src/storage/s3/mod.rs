@@ -1315,6 +1315,10 @@ impl StorageTrait for S3Storage {
             object_checksum.clone(),
         );
 
+        let source_object_checksum_algorithm = object_checksum
+            .as_ref()
+            .and_then(|oc| oc.checksum_algorithm.clone());
+
         let mut upload_manager = UploadManager::new(
             self.client.clone().unwrap(),
             self.config.clone(),
@@ -1328,6 +1332,7 @@ impl StorageTrait for S3Storage {
             source_key.to_string(),
             source_size,
             source_additional_checksum,
+            source_object_checksum_algorithm,
             if_match,
             if_none_match,
             copy_source_if_match,
@@ -1810,6 +1815,35 @@ fn get_annotation_checksum_algorithm(
     } else if source_annotation.checksum_xxhash3.is_some() {
         Some(ChecksumAlgorithm::Xxhash3)
     } else if source_annotation.checksum_xxhash128.is_some() {
+        Some(ChecksumAlgorithm::Xxhash128)
+    } else {
+        None
+    }
+}
+
+fn get_additional_checksum_algorithm(
+    get_object_output: &GetObjectOutput,
+) -> Option<ChecksumAlgorithm> {
+    // Multiple checksum algorithms are not supported.
+    if get_object_output.checksum_crc64_nvme.is_some() {
+        Some(ChecksumAlgorithm::Crc64Nvme)
+    } else if get_object_output.checksum_sha512.is_some() {
+        Some(ChecksumAlgorithm::Sha512)
+    } else if get_object_output.checksum_sha256.is_some() {
+        Some(ChecksumAlgorithm::Sha256)
+    } else if get_object_output.checksum_sha1.is_some() {
+        Some(ChecksumAlgorithm::Sha1)
+    } else if get_object_output.checksum_md5.is_some() {
+        Some(ChecksumAlgorithm::Md5)
+    } else if get_object_output.checksum_crc32.is_some() {
+        Some(ChecksumAlgorithm::Crc32)
+    } else if get_object_output.checksum_crc32_c.is_some() {
+        Some(ChecksumAlgorithm::Crc32C)
+    } else if get_object_output.checksum_xxhash64.is_some() {
+        Some(ChecksumAlgorithm::Xxhash64)
+    } else if get_object_output.checksum_xxhash3.is_some() {
+        Some(ChecksumAlgorithm::Xxhash3)
+    } else if get_object_output.checksum_xxhash128.is_some() {
         Some(ChecksumAlgorithm::Xxhash128)
     } else {
         None

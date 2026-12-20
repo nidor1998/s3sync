@@ -2041,6 +2041,7 @@ impl TryFrom<CLIArgs> for Config {
 
         if let StoragePath::S3 { bucket, .. } = storage_path::parse_storage_path(&value.source) {
             if is_express_onezone_storage(&bucket) {
+                enable_default_checksum = false;
                 if !value.disable_express_one_zone_additional_checksum {
                     checksum_mode = Some(ChecksumMode::Enabled);
                 }
@@ -2051,11 +2052,7 @@ impl TryFrom<CLIArgs> for Config {
                 {
                     enable_default_checksum = false;
                 } else {
-                    if value.disable_default_checksum {
-                        checksum_mode = value
-                            .enable_additional_checksum
-                            .then_some(ChecksumMode::Enabled);
-                    } else {
+                    if !value.disable_default_checksum {
                         checksum_mode = Some(ChecksumMode::Enabled);
                     }
                 }
@@ -2065,6 +2062,7 @@ impl TryFrom<CLIArgs> for Config {
         let mut request_checksum_calculation = RequestChecksumCalculation::WhenRequired;
         if let StoragePath::S3 { bucket, .. } = storage_path::parse_storage_path(&value.target) {
             if is_express_onezone_storage(&bucket) {
+                enable_default_checksum = false;
                 if additional_checksum_algorithm.is_none()
                     && !value.disable_express_one_zone_additional_checksum
                 {
@@ -2089,6 +2087,8 @@ impl TryFrom<CLIArgs> for Config {
                         additional_checksum_algorithm = Some(ChecksumAlgorithm::Crc64Nvme);
                         full_object_checksum = true;
                         request_checksum_calculation = RequestChecksumCalculation::WhenSupported;
+                    } else {
+                        enable_default_checksum = false;
                     }
                 }
             }

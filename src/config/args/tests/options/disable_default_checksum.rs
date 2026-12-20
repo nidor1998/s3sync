@@ -149,7 +149,7 @@ mod tests {
 
         let config = build_config_from_args(args).unwrap();
 
-        assert!(config.enable_default_checksum);
+        assert!(!config.enable_default_checksum);
         assert_eq!(
             config.additional_checksum_algorithm,
             Some(ChecksumAlgorithm::Sha256)
@@ -176,7 +176,7 @@ mod tests {
 
         let config = build_config_from_args(args).unwrap();
 
-        assert!(config.enable_default_checksum);
+        assert!(!config.enable_default_checksum);
         assert_eq!(
             config.additional_checksum_algorithm,
             Some(ChecksumAlgorithm::Sha256)

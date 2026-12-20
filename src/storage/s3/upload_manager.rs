@@ -31,6 +31,7 @@ use crate::config::Config;
 use crate::storage;
 use crate::storage::checksum::AdditionalChecksum;
 use crate::storage::e_tag_verify::{generate_e_tag_hash, is_multipart_upload_e_tag};
+use crate::storage::s3::get_additional_checksum_algorithm;
 use crate::storage::{
     Storage, convert_copy_to_put_object_output, convert_copy_to_upload_part_output,
     convert_to_buf_byte_stream_with_callback, verify_ranged_get_object_output,
@@ -157,6 +158,7 @@ pub struct UploadManager {
     source_key: String,
     source_total_size: u64,
     source_additional_checksum: Option<String>,
+    source_additional_checksum_algorithm: Option<ChecksumAlgorithm>,
     if_match: Option<String>,
     if_none_match: Option<String>,
     copy_source_if_match: Option<String>,
@@ -178,6 +180,7 @@ impl UploadManager {
         source_key: String,
         source_total_size: u64,
         source_additional_checksum: Option<String>,
+        source_additional_checksum_algorithm: Option<ChecksumAlgorithm>,
         if_match: Option<String>,
         if_none_match: Option<String>,
         copy_source_if_match: Option<String>,
@@ -197,6 +200,7 @@ impl UploadManager {
             source_key,
             source_total_size,
             source_additional_checksum,
+            source_additional_checksum_algorithm,
             if_match,
             if_none_match,
             copy_source_if_match,
@@ -566,7 +570,8 @@ impl UploadManager {
             .e_tag()
             .map(|e_tag| e_tag.to_string());
         let source_local_storage = source_e_tag.is_none();
-        let source_checksum = self.source_additional_checksum.clone();
+        let mut source_checksum = self.source_additional_checksum.clone();
+        let source_checksum_algorithm = self.source_additional_checksum_algorithm.clone();
         let source_storage_class = get_object_output_first_chunk.storage_class().cloned();
         let source_version_id = get_object_output_first_chunk
             .version_id()
@@ -682,6 +687,12 @@ impl UploadManager {
                 self.config.additional_checksum_algorithm.clone(),
             );
 
+            if self.config.enable_default_checksum
+                && source_checksum_algorithm != Some(ChecksumAlgorithm::Crc64Nvme)
+            {
+                source_checksum = None;
+            }
+
             self.validate_checksum(
                 key,
                 source_checksum,
@@ -698,7 +709,7 @@ impl UploadManager {
                 self.source_total_size,
                 self.source_total_size, // Assuming the size is the same as source
             )
-            .await;
+            .await?;
         }
 
         Ok(PutObjectOutput::builder()
@@ -1872,12 +1883,13 @@ impl UploadManager {
         let source_remote_storage = get_object_output.e_tag().is_some();
         let source_e_tag = get_object_output.e_tag().map(|e_tag| e_tag.to_string());
         let source_local_storage = source_e_tag.is_none();
-        let source_checksum = self.source_additional_checksum.clone();
+        let mut source_checksum = self.source_additional_checksum.clone();
         let source_storage_class = get_object_output.storage_class().cloned();
         let source_version_id = get_object_output.version_id().map(|v| v.to_string());
         let source_last_modified = get_object_output.last_modified().copied();
 
         let full_object_checksum = self.config.full_object_checksum;
+        let source_checksum_algorithm = get_additional_checksum_algorithm(&get_object_output);
 
         let buffer = if !self.config.server_side_copy {
             // The source object may have been overwritten after it was listed. Then the body is
@@ -2296,6 +2308,12 @@ impl UploadManager {
                 self.config.additional_checksum_algorithm.as_ref().cloned(),
             );
 
+            if self.config.enable_default_checksum
+                && source_checksum_algorithm != Some(ChecksumAlgorithm::Crc64Nvme)
+            {
+                source_checksum = None;
+            }
+
             self.validate_checksum(
                 key,
                 source_checksum,
@@ -2309,7 +2327,7 @@ impl UploadManager {
                 self.source_total_size,
                 self.source_total_size, // Assuming the size is the same as source
             )
-            .await;
+            .await?;
         }
 
         Ok(put_object_output)
@@ -2329,13 +2347,19 @@ impl UploadManager {
         source_last_modified: Option<DateTime>,
         source_content_length: u64,
         target_content_length: u64,
-    ) {
+    ) -> Result<()> {
         // Without a target algorithm, the target storage calculates no additional checksum, so
         // there is no verification to skip.
         if self.config.additional_checksum_mode.is_some()
             && self.config.additional_checksum_algorithm.is_some()
             && source_checksum.is_none()
         {
+            // If default checksum is enabled, skip additional checksum verification
+            // when the source checksum is not available CRC64NVME checksum (pre-2025 or CRC32 objects).
+            if self.config.enable_default_checksum {
+                return Ok(());
+            }
+
             self.send_stats(SyncWarning {
                 key: key.to_string(),
             })
@@ -2403,6 +2427,17 @@ impl UploadManager {
                         "skip additional checksum verification."
                     );
                 } else {
+                    if self.config.additional_checksum_algorithm
+                        == Some(ChecksumAlgorithm::Crc64Nvme)
+                    {
+                        event_data.event_type = EventType::SYNC_CHECKSUM_MISMATCH;
+                        self.config.event_manager.trigger_event(event_data).await;
+
+                        return Err(anyhow!(format!(
+                            "full object checksum(CRC64NVME) mismatch: key={key}, algorithm={additional_checksum_algorithm}, target checksum={target_checksum}, source checksum={source_checksum}. file in the target storage may be corrupted."
+                        )));
+                    }
+
                     self.send_stats(SyncWarning {
                         key: key.to_string(),
                     })
@@ -2448,6 +2483,7 @@ impl UploadManager {
                 );
             }
         }
+        Ok(())
     }
 
     fn generate_e_tag_hash(&self, parts_count: i64) -> String {
@@ -3235,6 +3271,7 @@ mod tests {
             "source-key".to_string(),
             source_total_size,
             None,
+            None,
             if_match,
             None,
             None,
@@ -3263,7 +3300,8 @@ mod tests {
                 1024,
                 1024,
             )
-            .await;
+            .await
+            .unwrap();
 
         assert!(fake_s3.requests().is_empty());
         upload_manager.has_warning.load(Ordering::SeqCst)
