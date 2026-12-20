@@ -2086,6 +2086,9 @@ impl TryFrom<CLIArgs> for Config {
                     enable_default_checksum = false;
                 } else {
                     if additional_checksum_algorithm.is_none() {
+                        // An Express One Zone source turns the flag off above, but the default
+                        // algorithm still applies to this target, so the flag must say so.
+                        enable_default_checksum = true;
                         additional_checksum_algorithm = Some(ChecksumAlgorithm::Crc64Nvme);
                         full_object_checksum = true;
                         request_checksum_calculation = RequestChecksumCalculation::WhenSupported;
