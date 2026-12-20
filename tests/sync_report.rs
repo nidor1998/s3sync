@@ -60,6 +60,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--additional-checksum-algorithm",
@@ -91,6 +92,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--check-additional-checksum",
@@ -127,6 +129,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--check-additional-checksum",
@@ -163,6 +166,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--report-sync-status",
@@ -197,6 +201,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--report-sync-status",
@@ -231,6 +236,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--report-sync-status",
@@ -268,6 +274,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--additional-checksum-algorithm",
@@ -301,6 +308,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--check-additional-checksum",
@@ -337,6 +345,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--report-sync-status",
@@ -374,6 +383,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--metadata",
@@ -403,6 +413,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--check-additional-checksum",
@@ -484,6 +495,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--additional-checksum-algorithm",
@@ -516,6 +528,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--check-additional-checksum",
@@ -543,6 +556,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--check-additional-checksum",
@@ -579,6 +593,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--check-additional-checksum",
@@ -615,6 +630,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--report-sync-status",
@@ -649,6 +665,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--report-sync-status",
@@ -686,6 +703,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--additional-checksum-algorithm",
@@ -719,6 +737,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--report-sync-status",
@@ -753,6 +772,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--check-additional-checksum",
@@ -792,6 +812,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--metadata",
@@ -821,6 +842,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--check-additional-checksum",
@@ -871,6 +893,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--report-sync-status",
@@ -952,6 +975,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--additional-checksum-algorithm",
@@ -984,6 +1008,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1015,6 +1040,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1056,6 +1082,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1097,6 +1124,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1136,6 +1164,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1177,6 +1206,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--additional-checksum-algorithm",
@@ -1211,6 +1241,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1244,6 +1275,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1283,6 +1315,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1327,6 +1360,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--metadata",
@@ -1357,6 +1391,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1387,6 +1422,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1433,6 +1469,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--additional-checksum-algorithm",
@@ -1467,6 +1504,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1498,6 +1536,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1540,6 +1579,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--additional-checksum-algorithm",
@@ -1572,6 +1612,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1600,6 +1641,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1688,6 +1730,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--additional-checksum-algorithm",
@@ -1734,6 +1777,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1765,6 +1809,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1808,6 +1853,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1841,6 +1887,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1886,6 +1933,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -1935,6 +1983,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -2024,6 +2073,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "--additional-checksum-algorithm",
@@ -2054,6 +2104,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -2085,6 +2136,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -2128,6 +2180,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -2160,6 +2213,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -2205,6 +2259,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -2238,6 +2293,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -2338,6 +2394,7 @@ mod tests {
         {
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -2368,6 +2425,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -2421,6 +2479,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -2484,6 +2543,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -2524,6 +2584,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -2546,6 +2607,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -2599,6 +2661,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",
@@ -2639,6 +2702,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-profile",
                 "s3sync-e2e-test",
                 "--target-profile",

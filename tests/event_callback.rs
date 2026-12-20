@@ -28,6 +28,7 @@ mod tests {
 
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--target-profile",
                 "s3sync-e2e-test",
                 "./test_data/e2e_test/case1/",

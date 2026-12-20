@@ -1231,6 +1231,7 @@ impl TestHelper {
     pub async fn sync_test_data(&self, target_bucket_url: &str) {
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "./test_data/e2e_test/case1/",
@@ -1259,6 +1260,7 @@ impl TestHelper {
     ) {
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--website-redirect",
@@ -1284,6 +1286,7 @@ impl TestHelper {
     pub async fn sync_directory_bucket_test_data(&self, target_bucket_url: &str) {
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "./test_data/e2e_test/case1/",
@@ -1300,6 +1303,7 @@ impl TestHelper {
     pub async fn sync_test_data_with_all_metadata_option(&self, target_bucket_url: &str) {
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--content-disposition",
@@ -1339,6 +1343,7 @@ impl TestHelper {
     pub async fn sync_test_data_with_sha256(&self, target_bucket_url: &str) {
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -1364,6 +1369,7 @@ impl TestHelper {
     pub async fn sync_test_data_with_sha512(&self, target_bucket_url: &str) {
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -1389,6 +1395,7 @@ impl TestHelper {
     pub async fn sync_test_data_with_md5(&self, target_bucket_url: &str) {
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -1414,6 +1421,7 @@ impl TestHelper {
     pub async fn sync_test_data_with_xxhash128(&self, target_bucket_url: &str) {
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -1439,6 +1447,7 @@ impl TestHelper {
     pub async fn sync_test_data_with_xxhash3(&self, target_bucket_url: &str) {
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -1464,6 +1473,7 @@ impl TestHelper {
     pub async fn sync_test_data_with_xxhash64(&self, target_bucket_url: &str) {
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -1489,6 +1499,7 @@ impl TestHelper {
     pub async fn sync_test_data_with_sha1(&self, target_bucket_url: &str) {
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -1514,6 +1525,7 @@ impl TestHelper {
     pub async fn sync_test_data_with_crc32(&self, target_bucket_url: &str) {
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -1539,6 +1551,7 @@ impl TestHelper {
     pub async fn sync_test_data_with_crc32c(&self, target_bucket_url: &str) {
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -1564,6 +1577,7 @@ impl TestHelper {
     pub async fn sync_test_data_with_crc64nvme(&self, target_bucket_url: &str) {
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -1591,6 +1605,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             LARGE_FILE_DIR,
@@ -1609,6 +1624,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--remove-modified-filter",
@@ -1632,6 +1648,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--website-redirect",
@@ -1656,6 +1673,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             LARGE_FILE_DIR,
@@ -1681,6 +1699,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             LARGE_FILE_DIR,
@@ -1707,6 +1726,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             LARGE_FILE_DIR,
@@ -1733,6 +1753,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             LARGE_FILE_DIR,
@@ -1759,6 +1780,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             LARGE_FILE_DIR,
@@ -1785,6 +1807,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             LARGE_FILE_DIR,
@@ -1811,6 +1834,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             LARGE_FILE_DIR,
@@ -1837,6 +1861,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             LARGE_FILE_DIR,
@@ -1863,6 +1888,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             LARGE_FILE_DIR,
@@ -1889,6 +1915,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--full-object-checksum",
@@ -1916,6 +1943,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--full-object-checksum",
@@ -1939,6 +1967,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--content-disposition",
@@ -1973,6 +2002,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -1993,6 +2023,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2013,6 +2044,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2033,6 +2065,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2053,6 +2086,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2073,6 +2107,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2093,6 +2128,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2113,6 +2149,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2133,6 +2170,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2153,6 +2191,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2173,6 +2212,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2193,6 +2233,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2213,6 +2254,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--full-object-checksum",
@@ -2234,6 +2276,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--full-object-checksum",
@@ -2255,6 +2298,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2275,6 +2319,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2295,6 +2340,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2315,6 +2361,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2335,6 +2382,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2355,6 +2403,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2375,6 +2424,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2395,6 +2445,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2415,6 +2466,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2438,6 +2490,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--full-object-checksum",
@@ -2459,6 +2512,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
@@ -2482,6 +2536,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--full-object-checksum",
@@ -2503,6 +2558,7 @@ impl TestHelper {
 
         let args = vec![
             "s3sync",
+            "--disable-default-checksum",
             "--target-profile",
             "s3sync-e2e-test",
             "--additional-checksum-algorithm",
