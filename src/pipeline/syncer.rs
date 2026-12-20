@@ -4866,6 +4866,41 @@ mod tests {
             full_object_checksum
         );
 
+        // An S3 target uploads with its own part sizes, so without the object parts of the
+        // source its composite checksum never matches the one of the source object.
+        let config = build_checksum_test_config(&[
+            "--additional-checksum-algorithm",
+            "SHA256",
+            "s3://source-bucket",
+            "s3://target-bucket",
+        ]);
+        assert!(config.additional_checksum_mode_by_default);
+        let syncer = build_local_object_syncer(config, None).await;
+        assert_eq!(
+            syncer.source_checksum_to_verify(
+                composite_checksum.clone(),
+                Some(&[ChecksumAlgorithm::Sha256])
+            ),
+            None
+        );
+
+        let config = build_checksum_test_config(&[
+            "--enable-additional-checksum",
+            "--additional-checksum-algorithm",
+            "SHA256",
+            "s3://source-bucket",
+            "s3://target-bucket",
+        ]);
+        assert!(!config.additional_checksum_mode_by_default);
+        let syncer = build_local_object_syncer(config, None).await;
+        assert_eq!(
+            syncer.source_checksum_to_verify(
+                composite_checksum.clone(),
+                Some(&[ChecksumAlgorithm::Sha256])
+            ),
+            composite_checksum
+        );
+
         // With --enable-additional-checksum, a composite checksum is still verified.
         let config = build_checksum_test_config(&[
             "--enable-additional-checksum",
