@@ -1780,7 +1780,8 @@ impl StorageTrait for LocalStorage {
                     self.config.full_object_checksum,
                     self.cancellation_token.clone(),
                 )
-                .await?,
+                .await
+                .map_err(|e| source_modified_if_unexpected_eof(key, e))?,
             )
         } else {
             None
@@ -2263,6 +2264,24 @@ fn is_fatal_walkdir_error(
 }
 
 /// Whether the error is a NotFound I/O error, which means that a listed file has been removed.
+/// The checksum of a source file is calculated up to the size that the file had when it was
+/// opened, so an unexpected end of file means that the file has shrunk while it was read.
+fn source_modified_if_unexpected_eof(key: &str, error: anyhow::Error) -> anyhow::Error {
+    let is_unexpected_eof = error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::UnexpectedEof);
+    if !is_unexpected_eof {
+        return error;
+    }
+
+    warn!(
+        key = key,
+        "the file has shrunk while its checksum was calculated. \
+         the source object was modified after it was listed."
+    );
+    anyhow!(S3syncError::SourceObjectModified)
+}
+
 fn is_not_found_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -2346,6 +2365,61 @@ mod tests {
     use crate::types::token::create_pipeline_cancellation_token;
     use tokio::io::AsyncReadExt;
     use tracing_subscriber::EnvFilter;
+
+    #[test]
+    fn source_modified_if_unexpected_eof_maps_unexpected_eof() {
+        let error = source_modified_if_unexpected_eof(
+            "key",
+            io::Error::from(io::ErrorKind::UnexpectedEof).into(),
+        );
+
+        assert_eq!(
+            error.downcast_ref::<S3syncError>(),
+            Some(&S3syncError::SourceObjectModified)
+        );
+    }
+
+    #[test]
+    fn source_modified_if_unexpected_eof_keeps_other_errors() {
+        let error = source_modified_if_unexpected_eof(
+            "key",
+            io::Error::from(io::ErrorKind::PermissionDenied).into(),
+        );
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let error = source_modified_if_unexpected_eof("key", anyhow!(S3syncError::Cancelled));
+        assert!(is_cancelled_error(&error));
+    }
+
+    // The error of a file that is shorter than expected by the checksum calculation is the one
+    // that source_modified_if_unexpected_eof() maps.
+    #[tokio::test]
+    async fn source_modified_if_unexpected_eof_maps_short_read_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("data");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        let mut buffer = vec![0u8; 16];
+
+        let error = crate::storage::e_tag_verify::read_part_strictly(
+            &mut file,
+            11,
+            &mut buffer,
+            &create_pipeline_cancellation_token(),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+
+        let error = source_modified_if_unexpected_eof("key", error);
+        assert_eq!(
+            error.downcast_ref::<S3syncError>(),
+            Some(&S3syncError::SourceObjectModified)
+        );
+    }
 
     const TEST_DATA_SIZE: u64 = 5;
     const TEST_SOURCE_OBJECTS_COUNT: usize = 6;
