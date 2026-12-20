@@ -927,7 +927,7 @@ impl ObjectSyncer {
                         object.clone(),
                         object.checksum_algorithm(),
                     )
-                    .await;
+                    .await?;
 
                 let object_checksum = self
                     .build_object_checksum(
@@ -1601,17 +1601,19 @@ impl ObjectSyncer {
         range: Option<String>,
         object: S3syncObject,
         checksum_algorithm: Option<&[ChecksumAlgorithm]>,
-    ) -> Option<String> {
+    ) -> Result<Option<String>> {
         // If the object is from local storage, we can get the additional checksum directly.
         if self.base.source.as_ref().unwrap().is_local_storage() {
-            return get_additional_checksum(
+            return Ok(get_additional_checksum(
                 get_object_output,
                 self.base.config.additional_checksum_algorithm.clone(),
-            );
+            ));
         }
 
         // If additional_checksum_mode is not set in remote storage, we cannot get the final checksum.
-        self.base.config.additional_checksum_mode.as_ref()?;
+        if self.base.config.additional_checksum_mode.is_none() {
+            return Ok(None);
+        }
 
         let additional_checksum_algorithm = self.source_checksum_algorithm(checksum_algorithm);
 
@@ -1619,7 +1621,10 @@ impl ObjectSyncer {
         // It is the checksum of the source algorithm, like the one of the head object below:
         // whether it is a full object checksum decides whether the object has object parts.
         if range.is_none() {
-            return get_additional_checksum(get_object_output, additional_checksum_algorithm);
+            return Ok(get_additional_checksum(
+                get_object_output,
+                additional_checksum_algorithm,
+            ));
         }
 
         // if range option is specified, we need to get the final checksum from the head object.
@@ -1667,13 +1672,33 @@ impl ObjectSyncer {
                 .await;
             self.base.set_warning();
 
-            return None;
+            return Ok(None);
         }
 
-        get_additional_checksum_with_head_object(
-            &head_object_result.unwrap(),
+        let head_object_output = head_object_result.unwrap();
+
+        // The HeadObject request is not pinned to the object of the first chunk. If the source
+        // object was overwritten in between, its checksum is not the one of the downloaded body.
+        let first_chunk_e_tag = normalize_e_tag(&get_object_output.e_tag().map(str::to_string));
+        let head_object_e_tag = normalize_e_tag(&head_object_output.e_tag().map(str::to_string));
+        if first_chunk_e_tag.is_some()
+            && head_object_e_tag.is_some()
+            && first_chunk_e_tag != head_object_e_tag
+        {
+            debug!(
+                worker_index = self.worker_index,
+                key = object.key(),
+                first_chunk_e_tag = first_chunk_e_tag,
+                head_object_e_tag = head_object_e_tag,
+                "the ETag of the source object has changed since the first chunk was downloaded."
+            );
+            return Err(anyhow!(S3syncError::SourceObjectModified));
+        }
+
+        Ok(get_additional_checksum_with_head_object(
+            &head_object_output,
             additional_checksum_algorithm,
-        )
+        ))
     }
 
     async fn get_first_chunk_range(&self, object: S3syncObject) -> Result<Option<String>> {
@@ -4667,7 +4692,8 @@ mod tests {
                 object.clone(),
                 object.checksum_algorithm(),
             )
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(final_checksum, Some("ZfX5vT9m/o8=".to_string()));
         assert!(is_full_object_checksum(&final_checksum));
@@ -4701,7 +4727,8 @@ mod tests {
                 object.clone(),
                 object.checksum_algorithm(),
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(final_checksum, Some("ZfX5vT9m/o8=".to_string()));
 
         // But it cannot be compared with the SHA256 checksum of the target object.
@@ -4741,7 +4768,8 @@ mod tests {
                 object.clone(),
                 object.checksum_algorithm(),
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(
             final_checksum,
             Some("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".to_string())
@@ -5361,7 +5389,8 @@ mod tests {
                 object.clone(),
                 object.checksum_algorithm(),
             )
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(final_checksum, None);
         assert!(
@@ -5372,6 +5401,80 @@ mod tests {
         );
         assert!(has_sync_warning(&stats_receiver));
         assert_eq!(fake_s3.requests()[0].method, "HEAD");
+    }
+
+    // With a ranged download, the final checksum is read with HeadObject. If the source object
+    // was overwritten after the first chunk was downloaded, the checksum is not the one of the
+    // downloaded body, so the object is skipped as modified.
+    #[tokio::test]
+    async fn get_final_checksum_with_range_detects_modified_source() {
+        use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start_with(|_| {
+            FakeResponse::xml(200, "")
+                .with_header("ETag", "\"ffffffffffffffffffffffffffffffff\"")
+                .with_header("x-amz-checksum-crc64nvme", "AAAAAAAAAAA=")
+                .with_header("x-amz-checksum-type", "FULL_OBJECT")
+        })
+        .await;
+        let (syncer, _stats_receiver) =
+            build_fake_s3_object_syncer(&fake_s3, &["--enable-additional-checksum"]).await;
+
+        let get_object_output = GetObjectOutput::builder()
+            .e_tag("\"0123456789abcdef0123456789abcdef\"")
+            .build();
+        let object = crc64nvme_source_object();
+
+        let error = syncer
+            .get_final_checksum(
+                &get_object_output,
+                Some("bytes=0-5242879".to_string()),
+                object.clone(),
+                object.checksum_algorithm(),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<S3syncError>(),
+            Some(&S3syncError::SourceObjectModified)
+        );
+    }
+
+    #[tokio::test]
+    async fn get_final_checksum_with_range_returns_head_object_checksum() {
+        use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start_with(|_| {
+            FakeResponse::xml(200, "")
+                .with_header("ETag", "\"0123456789abcdef0123456789abcdef\"")
+                .with_header("x-amz-checksum-crc64nvme", "ZfX5vT9m/o8=")
+                .with_header("x-amz-checksum-type", "FULL_OBJECT")
+        })
+        .await;
+        let (syncer, _stats_receiver) =
+            build_fake_s3_object_syncer(&fake_s3, &["--enable-additional-checksum"]).await;
+
+        let get_object_output = GetObjectOutput::builder()
+            .e_tag("\"0123456789abcdef0123456789abcdef\"")
+            .build();
+        let object = crc64nvme_source_object();
+
+        let final_checksum = syncer
+            .get_final_checksum(
+                &get_object_output,
+                Some("bytes=0-5242879".to_string()),
+                object.clone(),
+                object.checksum_algorithm(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(final_checksum, Some("ZfX5vT9m/o8=".to_string()));
     }
 
     // Answers ListObjectAnnotations of the source with no annotations, and that of the target
