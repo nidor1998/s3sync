@@ -2503,8 +2503,10 @@ impl UploadManager {
 
                         // The checksum of a local file is calculated before its body is read
                         // for the upload, so the file may have been modified in between. If
-                        // it was, it is skipped like any other source object modified during
-                        // the transfer, and does not fail the whole sync.
+                        // it was, the mismatch does not fail the whole sync. But the upload is
+                        // already committed: the object in the target storage does not match
+                        // the source, and it is newer than the source, so the next run does not
+                        // sync it by default. It is reported as a mismatch that needs a re-sync.
                         if !source_remote_storage
                             && self
                                 .is_local_source_modified(
@@ -2519,9 +2521,10 @@ impl UploadManager {
                                 target_checksum = target_checksum,
                                 source_checksum = source_checksum,
                                 "full object checksum(CRC64NVME) mismatch. \
-                                 the source file was modified during the transfer."
+                                 the source file was modified during the transfer. \
+                                 the object in the target storage does not match the source."
                             );
-                            return Err(anyhow!(S3syncError::SourceObjectModified));
+                            return Err(anyhow!(S3syncError::SourceObjectModifiedDuringUpload));
                         }
 
                         return Err(anyhow!(format!(
@@ -3590,10 +3593,11 @@ mod tests {
     }
 
     // The checksum of a local file is calculated before its body is read for the upload. If the
-    // file has another last modified time after a mismatch, it was modified in between, so it is
-    // skipped like any other source object modified during the transfer.
+    // file has another last modified time after a mismatch, it was modified in between. The upload
+    // is already committed, so it is not reported as skipped, but as a mismatch that needs a
+    // re-sync, and it does not fail the whole sync.
     #[tokio::test]
-    async fn validate_checksum_crc64nvme_mismatch_with_modified_local_source_is_skipped() {
+    async fn validate_checksum_crc64nvme_mismatch_with_modified_local_source_needs_resync() {
         init_dummy_tracing_subscriber();
 
         let error = validate_crc64nvme_checksum_mismatch_with_local_source(
@@ -3606,11 +3610,11 @@ mod tests {
         )
         .await;
 
-        assert_source_object_modified(&error);
+        assert_source_object_modified_during_upload(&error);
     }
 
     #[tokio::test]
-    async fn validate_checksum_crc64nvme_mismatch_with_resized_local_source_is_skipped() {
+    async fn validate_checksum_crc64nvme_mismatch_with_resized_local_source_needs_resync() {
         init_dummy_tracing_subscriber();
 
         // The last modified time is restored, so only the size shows the modification.
@@ -3625,11 +3629,11 @@ mod tests {
         )
         .await;
 
-        assert_source_object_modified(&error);
+        assert_source_object_modified_during_upload(&error);
     }
 
     #[tokio::test]
-    async fn validate_checksum_crc64nvme_mismatch_with_removed_local_source_is_skipped() {
+    async fn validate_checksum_crc64nvme_mismatch_with_removed_local_source_needs_resync() {
         init_dummy_tracing_subscriber();
 
         let error = validate_crc64nvme_checksum_mismatch_with_local_source(
@@ -3638,7 +3642,7 @@ mod tests {
         )
         .await;
 
-        assert_source_object_modified(&error);
+        assert_source_object_modified_during_upload(&error);
     }
 
     // Nothing shows that the file was modified, so the mismatch fails the sync.
@@ -3960,6 +3964,15 @@ mod tests {
             Some(&S3syncError::SourceObjectModified),
             "{error:?}"
         );
+    }
+
+    fn assert_source_object_modified_during_upload(error: &anyhow::Error) {
+        assert_eq!(
+            error.downcast_ref::<S3syncError>(),
+            Some(&S3syncError::SourceObjectModifiedDuringUpload),
+            "{error:?}"
+        );
+        assert!(!crate::types::error::is_source_object_modified_error(error));
     }
 
     fn has_complete_multipart_upload(fake_s3: &FakeS3) -> bool {

@@ -7,7 +7,9 @@ use crate::storage::{
     verify_ranged_get_object_output,
 };
 use crate::types::SyncStatistics::{SyncComplete, SyncDelete, SyncError, SyncSkip, SyncWarning};
-use crate::types::error::{S3syncError, is_source_object_modified_error};
+use crate::types::error::{
+    S3syncError, is_source_object_modified_during_upload_error, is_source_object_modified_error,
+};
 use crate::types::event_callback::{EventData, EventType};
 use crate::types::{
     ANNOTATION_SYNC_REPORT_LOG_NAME, AnnotationMap, METADATA_SYNC_REPORT_LOG_NAME,
@@ -207,8 +209,10 @@ impl ObjectSyncer {
                 }
 
                 // A retry compares the object with the same listing, so it cannot succeed. The
-                // modified object is synced on the next run.
-                if is_source_object_modified_error(&e) {
+                // modified object is synced on the next run, unless the modification was only
+                // detected after the upload was committed: then the object in the target storage
+                // is newer than the source, and it needs a re-sync.
+                if let Some(message) = source_object_modified_warning_message(&e) {
                     self.base
                         .send_stats(SyncWarning {
                             key: key.to_string(),
@@ -216,8 +220,6 @@ impl ObjectSyncer {
                         .await;
                     self.base.set_warning();
 
-                    let message = "the source object was modified after it was listed. skipping. \
-                                   it will be synced on the next run.";
                     warn!(
                         worker_index = self.worker_index,
                         key = key,
@@ -1363,7 +1365,7 @@ impl ObjectSyncer {
     async fn handle_put_object_error(&self, key: &str, e: Error) -> Result<()> {
         // The modified-source and force-retry branches of sync_object_with_force_retry() record
         // the warning and emit the event, so do not record it twice.
-        if is_source_object_modified_error(&e) || is_force_retryable_error(&e) {
+        if source_object_modified_warning_message(&e).is_some() || is_force_retryable_error(&e) {
             return Err(e);
         }
 
@@ -2772,6 +2774,33 @@ fn event_source_version_id(object: &S3syncObject) -> Option<String> {
         S3syncObject::PackedVersions(_) => None,
         _ => object.version_id().map(|version_id| version_id.to_string()),
     }
+}
+
+/// Returns the warning for a source object that was modified during the sync, or `None` for any
+/// other error.
+///
+/// A modification detected before the upload is committed leaves the target as it was, so the
+/// object is skipped and synced on the next run. A modification that is only detected after the
+/// upload is committed leaves an object in the target storage that does not match the source and
+/// is newer than it, so the next run does not sync it by default.
+fn source_object_modified_warning_message(e: &Error) -> Option<&'static str> {
+    if is_source_object_modified_error(e) {
+        return Some(
+            "the source object was modified after it was listed. skipping. \
+             it will be synced on the next run.",
+        );
+    }
+
+    if is_source_object_modified_during_upload_error(e) {
+        return Some(
+            "the source object was modified during the transfer. \
+             the object in the target storage does not match the source. \
+             it is newer than the source, so it is not synced on the next run by default. \
+             it needs a re-sync.",
+        );
+    }
+
+    None
 }
 
 fn is_force_retryable_error(e: &Error) -> bool {
@@ -5725,6 +5754,50 @@ mod tests {
 
         assert!(is_source_object_modified_error(&result.unwrap_err()));
         assert!(!has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn handle_put_object_error_source_object_modified_during_upload_records_no_warning() {
+        init_dummy_tracing_subscriber();
+
+        let (syncer, has_warning) = create_object_syncer_for_put_object_error_test(false).await;
+
+        let result = syncer
+            .handle_put_object_error(
+                "key",
+                anyhow!(S3syncError::SourceObjectModifiedDuringUpload),
+            )
+            .await;
+
+        assert!(is_source_object_modified_during_upload_error(
+            &result.unwrap_err()
+        ));
+        assert!(!has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn source_object_modified_warning_message_test() {
+        let skipped =
+            source_object_modified_warning_message(&anyhow!(S3syncError::SourceObjectModified))
+                .unwrap();
+        assert!(skipped.contains("it will be synced on the next run"));
+
+        // The upload is already committed, so the message must not promise the next run.
+        let needs_resync = source_object_modified_warning_message(&anyhow!(
+            S3syncError::SourceObjectModifiedDuringUpload
+        ))
+        .unwrap();
+        assert!(!needs_resync.contains("skipping"));
+        assert!(!needs_resync.contains("it will be synced on the next run"));
+        assert!(needs_resync.contains("re-sync"));
+
+        assert!(source_object_modified_warning_message(&anyhow!("other error")).is_none());
+        assert!(
+            source_object_modified_warning_message(&anyhow!(
+                S3syncError::DownloadForceRetryableError
+            ))
+            .is_none()
+        );
     }
 
     #[tokio::test]

@@ -42,8 +42,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - S3 Express One Zone keeps its own default (`--disable-express-one-zone-additional-checksum`).
 - A full object checksum (CRC64NVME) mismatch now fails the sync with an error. Previously, it was reported as a
   warning. This also applies when `--additional-checksum-algorithm CRC64NVME` is specified explicitly. A local source
-  file that was modified during the transfer (its modification time or size has changed) is skipped with a warning
-  instead, like any other source object modified during the transfer.
+  file that was modified during the transfer (its modification time or size has changed) is reported with a warning
+  instead (an error with `--warn-as-error`) and does not fail the whole sync. The upload is already committed at that
+  point, so the object in the target storage does not match the source and is not synced on the next run by default:
+  it needs a re-sync.
 - [Breaking change] The following options are no longer read from environment variables. Their variable names are
   too generic: a shell, a CI system or another tool may set them for an unrelated purpose, which could silently
   change what s3sync does (e.g. `DELETE=true` enabled `--delete`). Set these options on the command line instead.
