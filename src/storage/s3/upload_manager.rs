@@ -2398,6 +2398,23 @@ impl UploadManager {
             let target_checksum = target_checksum.unwrap();
             let source_checksum = source_checksum.unwrap();
 
+            // A full object checksum never matches a composite one. That happens when the source
+            // object was uploaded with a single PutObject and the target with a multipart upload.
+            // If the checksum mode was only enabled by default, the user did not ask for
+            // verification, so that is not worth a warning.
+            if self.config.additional_checksum_mode_by_default
+                && crate::types::is_full_object_checksum(&Some(source_checksum.clone()))
+                    != crate::types::is_full_object_checksum(&Some(target_checksum.clone()))
+            {
+                debug!(
+                    key = &key,
+                    target_checksum = target_checksum,
+                    source_checksum = source_checksum,
+                    "checksum types are different. skip additional checksum verification."
+                );
+                return Ok(());
+            }
+
             let additional_checksum_algorithm = self
                 .config
                 .additional_checksum_algorithm
@@ -3362,6 +3379,99 @@ mod tests {
                     config.additional_checksum_mode_by_default = true;
                     assert!(!config.enable_default_checksum);
                 },
+            )
+            .await
+        );
+    }
+
+    // Validates an object with the given source and target checksums and returns whether a
+    // warning was reported.
+    async fn validate_checksum_warns_with(
+        extra_args: &[&str],
+        modify_config: impl FnOnce(&mut Config),
+        source_checksum: &str,
+        target_checksum: &str,
+    ) -> bool {
+        let fake_s3 = FakeS3::start(|_| (500, "")).await;
+        let mut config = build_fake_s3_config(&fake_s3, extra_args);
+        modify_config(&mut config);
+        let mut upload_manager = build_fake_s3_upload_manager(config, 1024, None).await;
+
+        upload_manager
+            .validate_checksum(
+                "key",
+                Some(source_checksum.to_string()),
+                Some(target_checksum.to_string()),
+                &Some("\"0123456789abcdef0123456789abcdef\"".to_string()),
+                &Some("\"0123456789abcdef0123456789abcdef-3\"".to_string()),
+                true,
+                None,
+                None,
+                None,
+                1024,
+                1024,
+            )
+            .await
+            .unwrap();
+
+        assert!(fake_s3.requests().is_empty());
+        upload_manager.has_warning.load(Ordering::SeqCst)
+    }
+
+    fn enable_checksum_mode_by_default(config: &mut Config) {
+        config.additional_checksum_mode = Some(aws_sdk_s3::types::ChecksumMode::Enabled);
+        config.additional_checksum_mode_by_default = true;
+    }
+
+    // A source object uploaded with a single PutObject has a full object checksum, and the
+    // target uploaded with a multipart upload has a composite one. They never match, so with
+    // the checksum mode enabled only by default, that is not reported as a mismatch.
+    #[tokio::test]
+    async fn validate_checksum_with_mode_enabled_by_default_skips_different_checksum_types() {
+        init_dummy_tracing_subscriber();
+
+        assert!(
+            !validate_checksum_warns_with(
+                &["--additional-checksum-algorithm", "CRC32"],
+                enable_checksum_mode_by_default,
+                "AAAAAA==",
+                "BBBBBB==-3",
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_checksum_with_mode_enabled_by_default_warns_on_same_checksum_type() {
+        init_dummy_tracing_subscriber();
+
+        assert!(
+            validate_checksum_warns_with(
+                &["--additional-checksum-algorithm", "CRC32"],
+                enable_checksum_mode_by_default,
+                "AAAAAA==",
+                "BBBBBB==",
+            )
+            .await
+        );
+    }
+
+    // With --enable-additional-checksum, the user asked for verification, so checksums that
+    // cannot be compared are still reported.
+    #[tokio::test]
+    async fn validate_checksum_with_explicit_mode_warns_on_different_checksum_types() {
+        init_dummy_tracing_subscriber();
+
+        assert!(
+            validate_checksum_warns_with(
+                &[
+                    "--enable-additional-checksum",
+                    "--additional-checksum-algorithm",
+                    "CRC32",
+                ],
+                |_| {},
+                "AAAAAA==",
+                "BBBBBB==-3",
             )
             .await
         );
