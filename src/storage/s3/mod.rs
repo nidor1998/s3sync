@@ -78,14 +78,18 @@ impl StorageFactory for S3StorageFactory {
         has_warning: Arc<AtomicBool>,
         _object_to_list: Option<String>,
     ) -> Storage {
+        let client_config = client_config.as_ref().unwrap();
+        let client = match &path {
+            StoragePath::S3 { bucket, .. } => client_config.create_client_for_bucket(bucket).await,
+            StoragePath::Local(_) => client_config.create_client().await,
+        };
+
         S3Storage::boxed_new(
             config,
             path,
             cancellation_token,
             stats_sender,
-            Some(Arc::new(
-                client_config.as_ref().unwrap().create_client().await,
-            )),
+            Some(Arc::new(client)),
             request_payer,
             rate_limit_objects_per_sec,
             rate_limit_bandwidth,
