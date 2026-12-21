@@ -590,7 +590,11 @@ impl LocalStorage {
         // Since aws-sdk-s3 1.69.0, the checksum mode is always enabled,
         // and cannot be disabled(maybe).
         // So, s3sync check the checksum mode is enabled by the user.
-        if self.config.additional_checksum_mode.is_none() {
+        // --disable-additional-checksum-verify also disables the verification of a downloaded
+        // file, which the default additional checksum would otherwise run.
+        if self.config.additional_checksum_mode.is_none()
+            || self.config.disable_additional_checksum_verify
+        {
             return Ok(());
         }
 
@@ -648,6 +652,12 @@ impl LocalStorage {
                 event_data.event_type = EventType::SYNC_CHECKSUM_MISMATCH;
                 event_data.target_checksum = Some(target_final_checksum.clone());
                 self.config.event_manager.trigger_event(event_data).await;
+
+                if source_checksum_algorithm == Some(ChecksumAlgorithm::Crc64Nvme) {
+                    return Err(anyhow!(format!(
+                        "full object checksum(CRC64NVME) mismatch: key={key}, algorithm={additional_checksum_algorithm}, target checksum={target_final_checksum}, source checksum={source_final_checksum}. file in the target storage may be corrupted."
+                    )));
+                }
 
                 warn!(
                     key = key,
@@ -1756,6 +1766,10 @@ impl StorageTrait for LocalStorage {
             need_checksum = false;
         }
 
+        // The last modified time is read before the checksum is calculated, so that a file
+        // modified while or after it is calculated has another last modified time afterwards.
+        let last_modified = fs_util::get_last_modified(&path).await?;
+
         let checksum = if self.config.additional_checksum_algorithm.is_some() && need_checksum {
             Some(
                 generate_checksum_from_path_with_chunksize(
@@ -1770,7 +1784,8 @@ impl StorageTrait for LocalStorage {
                     self.config.full_object_checksum,
                     self.cancellation_token.clone(),
                 )
-                .await?,
+                .await
+                .map_err(|e| source_modified_if_unexpected_eof(key, e))?,
             )
         } else {
             None
@@ -1890,7 +1905,7 @@ impl StorageTrait for LocalStorage {
             .set_content_length(Some(content_length))
             .set_content_type(content_type)
             .set_content_range(content_range)
-            .last_modified(fs_util::get_last_modified(&path).await?)
+            .last_modified(last_modified)
             .set_body(body)
             .set_checksum_sha256(checksum_sha256)
             .set_checksum_sha1(checksum_sha1)
@@ -2253,6 +2268,24 @@ fn is_fatal_walkdir_error(
 }
 
 /// Whether the error is a NotFound I/O error, which means that a listed file has been removed.
+/// The checksum of a source file is calculated up to the size that the file had when it was
+/// opened, so an unexpected end of file means that the file has shrunk while it was read.
+fn source_modified_if_unexpected_eof(key: &str, error: anyhow::Error) -> anyhow::Error {
+    let is_unexpected_eof = error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::UnexpectedEof);
+    if !is_unexpected_eof {
+        return error;
+    }
+
+    warn!(
+        key = key,
+        "the file has shrunk while its checksum was calculated. \
+         the source object was modified after it was listed."
+    );
+    anyhow!(S3syncError::SourceObjectModified)
+}
+
 fn is_not_found_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -2336,6 +2369,61 @@ mod tests {
     use crate::types::token::create_pipeline_cancellation_token;
     use tokio::io::AsyncReadExt;
     use tracing_subscriber::EnvFilter;
+
+    #[test]
+    fn source_modified_if_unexpected_eof_maps_unexpected_eof() {
+        let error = source_modified_if_unexpected_eof(
+            "key",
+            io::Error::from(io::ErrorKind::UnexpectedEof).into(),
+        );
+
+        assert_eq!(
+            error.downcast_ref::<S3syncError>(),
+            Some(&S3syncError::SourceObjectModified)
+        );
+    }
+
+    #[test]
+    fn source_modified_if_unexpected_eof_keeps_other_errors() {
+        let error = source_modified_if_unexpected_eof(
+            "key",
+            io::Error::from(io::ErrorKind::PermissionDenied).into(),
+        );
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let error = source_modified_if_unexpected_eof("key", anyhow!(S3syncError::Cancelled));
+        assert!(is_cancelled_error(&error));
+    }
+
+    // The error of a file that is shorter than expected by the checksum calculation is the one
+    // that source_modified_if_unexpected_eof() maps.
+    #[tokio::test]
+    async fn source_modified_if_unexpected_eof_maps_short_read_error() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("data");
+        std::fs::write(&path, b"0123456789").unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        let mut buffer = vec![0u8; 16];
+
+        let error = crate::storage::e_tag_verify::read_part_strictly(
+            &mut file,
+            11,
+            &mut buffer,
+            &create_pipeline_cancellation_token(),
+            |_| {},
+        )
+        .await
+        .unwrap_err();
+
+        let error = source_modified_if_unexpected_eof("key", error);
+        assert_eq!(
+            error.downcast_ref::<S3syncError>(),
+            Some(&S3syncError::SourceObjectModified)
+        );
+    }
 
     const TEST_DATA_SIZE: u64 = 5;
     const TEST_SOURCE_OBJECTS_COUNT: usize = 6;
@@ -7088,6 +7176,107 @@ mod tests {
             .unwrap();
 
         assert!(has_warning.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn verify_local_file_skips_additional_checksum_with_disable_additional_checksum_verify() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_path = format!("{}/", target_dir.path().to_str().unwrap());
+        let real_path = target_dir.path().join("data1");
+        std::fs::write(&real_path, b"data12").unwrap();
+
+        // The default additional checksum enables the checksum mode of the S3 source.
+        let args = vec![
+            "s3sync",
+            "--source-access-key",
+            "dummy_access_key",
+            "--source-secret-access-key",
+            "dummy_secret_access_key",
+            "--disable-additional-checksum-verify",
+            "s3://dummy-bucket",
+            target_path.as_str(),
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        assert!(config.additional_checksum_mode.is_some());
+        let has_warning = Arc::new(AtomicBool::new(false));
+        let storage = build_local_storage_struct(
+            &config,
+            create_pipeline_cancellation_token(),
+            has_warning.clone(),
+        );
+
+        // source_express_onezone_storage = true skips the e_tag verification.
+        // Without --disable-additional-checksum-verify, this CRC64NVME mismatch is an error.
+        storage
+            .verify_local_file(
+                "data1",
+                None,
+                &None,
+                &None,
+                6,
+                Some("invalidchecksum".to_string()),
+                Some(ChecksumAlgorithm::Crc64Nvme),
+                &real_path,
+                None,
+                6,
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert!(!has_warning.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn verify_local_file_default_checksum_crc64nvme_mismatch_error() {
+        init_dummy_tracing_subscriber();
+        let _guard = set_scoped_s3sync_tracing_subscriber();
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_path = format!("{}/", target_dir.path().to_str().unwrap());
+        let real_path = target_dir.path().join("data1");
+        std::fs::write(&real_path, b"data12").unwrap();
+
+        let args = vec![
+            "s3sync",
+            "--source-access-key",
+            "dummy_access_key",
+            "--source-secret-access-key",
+            "dummy_secret_access_key",
+            "s3://dummy-bucket",
+            target_path.as_str(),
+        ];
+        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let storage = build_local_storage_struct(
+            &config,
+            create_pipeline_cancellation_token(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let result = storage
+            .verify_local_file(
+                "data1",
+                None,
+                &None,
+                &None,
+                6,
+                Some("invalidchecksum".to_string()),
+                Some(ChecksumAlgorithm::Crc64Nvme),
+                &real_path,
+                None,
+                6,
+                true,
+                None,
+                None,
+            )
+            .await;
+
+        assert!(result.is_err());
     }
 
     #[cfg(target_family = "unix")]

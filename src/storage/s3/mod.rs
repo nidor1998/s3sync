@@ -78,14 +78,18 @@ impl StorageFactory for S3StorageFactory {
         has_warning: Arc<AtomicBool>,
         _object_to_list: Option<String>,
     ) -> Storage {
+        let client_config = client_config.as_ref().unwrap();
+        let client = match &path {
+            StoragePath::S3 { bucket, .. } => client_config.create_client_for_bucket(bucket).await,
+            StoragePath::Local(_) => client_config.create_client().await,
+        };
+
         S3Storage::boxed_new(
             config,
             path,
             cancellation_token,
             stats_sender,
-            Some(Arc::new(
-                client_config.as_ref().unwrap().create_client().await,
-            )),
+            Some(Arc::new(client)),
             request_payer,
             rate_limit_objects_per_sec,
             rate_limit_bandwidth,
@@ -1315,6 +1319,10 @@ impl StorageTrait for S3Storage {
             object_checksum.clone(),
         );
 
+        let source_object_checksum_algorithm = object_checksum
+            .as_ref()
+            .and_then(|oc| oc.checksum_algorithm.clone());
+
         let mut upload_manager = UploadManager::new(
             self.client.clone().unwrap(),
             self.config.clone(),
@@ -1328,6 +1336,7 @@ impl StorageTrait for S3Storage {
             source_key.to_string(),
             source_size,
             source_additional_checksum,
+            source_object_checksum_algorithm,
             if_match,
             if_none_match,
             copy_source_if_match,
@@ -1816,6 +1825,35 @@ fn get_annotation_checksum_algorithm(
     }
 }
 
+fn get_additional_checksum_algorithm(
+    get_object_output: &GetObjectOutput,
+) -> Option<ChecksumAlgorithm> {
+    // Multiple checksum algorithms are not supported.
+    if get_object_output.checksum_crc64_nvme.is_some() {
+        Some(ChecksumAlgorithm::Crc64Nvme)
+    } else if get_object_output.checksum_sha512.is_some() {
+        Some(ChecksumAlgorithm::Sha512)
+    } else if get_object_output.checksum_sha256.is_some() {
+        Some(ChecksumAlgorithm::Sha256)
+    } else if get_object_output.checksum_sha1.is_some() {
+        Some(ChecksumAlgorithm::Sha1)
+    } else if get_object_output.checksum_md5.is_some() {
+        Some(ChecksumAlgorithm::Md5)
+    } else if get_object_output.checksum_crc32.is_some() {
+        Some(ChecksumAlgorithm::Crc32)
+    } else if get_object_output.checksum_crc32_c.is_some() {
+        Some(ChecksumAlgorithm::Crc32C)
+    } else if get_object_output.checksum_xxhash64.is_some() {
+        Some(ChecksumAlgorithm::Xxhash64)
+    } else if get_object_output.checksum_xxhash3.is_some() {
+        Some(ChecksumAlgorithm::Xxhash3)
+    } else if get_object_output.checksum_xxhash128.is_some() {
+        Some(ChecksumAlgorithm::Xxhash128)
+    } else {
+        None
+    }
+}
+
 pub fn remove_s3_prefix(key: &str, prefix: &str) -> String {
     key.to_string().replacen(prefix, "", 1)
 }
@@ -1896,6 +1934,165 @@ mod tests {
         assert!(!is_express_onezone_storage("bucket-x-s3"));
         assert!(!is_express_onezone_storage("bucket--x-s3s"));
         assert!(!is_express_onezone_storage("bucket"));
+    }
+
+    #[test]
+    fn get_additional_checksum_algorithm_none_test() {
+        init_dummy_tracing_subscriber();
+
+        assert_eq!(
+            get_additional_checksum_algorithm(&GetObjectOutput::builder().build()),
+            None
+        );
+
+        // Other attributes of the object do not make an additional checksum.
+        let get_object_output = GetObjectOutput::builder()
+            .e_tag("\"0123456789abcdef0123456789abcdef\"")
+            .content_length(1024)
+            .checksum_type(aws_sdk_s3::types::ChecksumType::FullObject)
+            .build();
+        assert_eq!(get_additional_checksum_algorithm(&get_object_output), None);
+    }
+
+    #[test]
+    fn get_additional_checksum_algorithm_single_algorithm_test() {
+        init_dummy_tracing_subscriber();
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_crc64_nvme("checksum")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Crc64Nvme)
+        );
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_sha512("checksum")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Sha512)
+        );
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_sha256("checksum")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Sha256)
+        );
+
+        let get_object_output = GetObjectOutput::builder().checksum_sha1("checksum").build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Sha1)
+        );
+
+        let get_object_output = GetObjectOutput::builder().checksum_md5("checksum").build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Md5)
+        );
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_crc32("checksum")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Crc32)
+        );
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_crc32_c("checksum")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Crc32C)
+        );
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_xxhash64("checksum")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Xxhash64)
+        );
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_xxhash3("checksum")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Xxhash3)
+        );
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_xxhash128("checksum")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Xxhash128)
+        );
+    }
+
+    // A composite checksum is reported with its algorithm, like a full object checksum.
+    #[test]
+    fn get_additional_checksum_algorithm_composite_checksum_test() {
+        init_dummy_tracing_subscriber();
+
+        let get_object_output = GetObjectOutput::builder()
+            .checksum_sha256("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=-2")
+            .build();
+        assert_eq!(
+            get_additional_checksum_algorithm(&get_object_output),
+            Some(ChecksumAlgorithm::Sha256)
+        );
+    }
+
+    // Multiple checksum algorithms are not supported: only one algorithm is returned, in the
+    // order CRC64NVME, SHA512, SHA256, SHA1, MD5, CRC32, CRC32C, XXHASH64, XXHASH3, XXHASH128.
+    #[test]
+    fn get_additional_checksum_algorithm_precedence_test() {
+        init_dummy_tracing_subscriber();
+
+        let expected_order = [
+            ChecksumAlgorithm::Crc64Nvme,
+            ChecksumAlgorithm::Sha512,
+            ChecksumAlgorithm::Sha256,
+            ChecksumAlgorithm::Sha1,
+            ChecksumAlgorithm::Md5,
+            ChecksumAlgorithm::Crc32,
+            ChecksumAlgorithm::Crc32C,
+            ChecksumAlgorithm::Xxhash64,
+            ChecksumAlgorithm::Xxhash3,
+            ChecksumAlgorithm::Xxhash128,
+        ];
+
+        // The object has the checksums of the algorithms from `first` on, so `first` wins.
+        for (first, expected) in expected_order.iter().enumerate() {
+            let mut builder = GetObjectOutput::builder();
+            for algorithm in &expected_order[first..] {
+                let checksum = Some("checksum".to_string());
+                builder = match algorithm {
+                    ChecksumAlgorithm::Crc64Nvme => builder.set_checksum_crc64_nvme(checksum),
+                    ChecksumAlgorithm::Sha512 => builder.set_checksum_sha512(checksum),
+                    ChecksumAlgorithm::Sha256 => builder.set_checksum_sha256(checksum),
+                    ChecksumAlgorithm::Sha1 => builder.set_checksum_sha1(checksum),
+                    ChecksumAlgorithm::Md5 => builder.set_checksum_md5(checksum),
+                    ChecksumAlgorithm::Crc32 => builder.set_checksum_crc32(checksum),
+                    ChecksumAlgorithm::Crc32C => builder.set_checksum_crc32_c(checksum),
+                    ChecksumAlgorithm::Xxhash64 => builder.set_checksum_xxhash64(checksum),
+                    ChecksumAlgorithm::Xxhash3 => builder.set_checksum_xxhash3(checksum),
+                    ChecksumAlgorithm::Xxhash128 => builder.set_checksum_xxhash128(checksum),
+                    _ => unreachable!(),
+                };
+            }
+
+            assert_eq!(
+                get_additional_checksum_algorithm(&builder.build()),
+                Some(expected.clone())
+            );
+        }
     }
 
     #[test]
@@ -2080,7 +2277,8 @@ mod tests {
     async fn get_object_if_match_failed_is_source_object_modified() {
         use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
 
-        init_dummy_tracing_subscriber();
+        // The log is enabled so that the hint of the debug log is evaluated.
+        let _guard = set_trace_subscriber();
 
         let fake_s3 = FakeS3::start_with(|_| {
             FakeResponse::xml(
@@ -2810,6 +3008,16 @@ mod tests {
         S3Storage::send_object_versions_with_sort(&sender, &mut object_versions)
             .await
             .unwrap();
+    }
+
+    // Enables the log on the current thread, so that the fields of the log records are evaluated.
+    fn set_trace_subscriber() -> tracing::subscriber::DefaultGuard {
+        init_dummy_tracing_subscriber();
+        let scoped_subscriber = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::try_new("s3sync=trace").unwrap())
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::set_default(scoped_subscriber)
     }
 
     fn init_dummy_tracing_subscriber() {

@@ -18,9 +18,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The access point can also be specified by its ARN
   (e.g. `s3://arn:aws:s3express:ap-northeast-1:000000000000:accesspoint/my-access-point--apne1-az4--xa-s3`).
   Only the access point name of the ARN is used; the region is taken from the usual configuration.
+- Added `--disable-default-checksum`, which turns off the default additional checksum (CRC64NVME) described below.
+- Path-style addressing is now also enabled by `s3.addressing_style = path` in the AWS config file, as the AWS CLI
+  does, so `--source-force-path-style` / `--target-force-path-style` is no longer needed with such a profile. The
+  setting is read from the profile specified by `--source-profile` / `--target-profile`, otherwise from the profile
+  the AWS SDK uses (`AWS_PROFILE` or `default`). It is ignored with `--source-accelerate` / `--target-accelerate`
+  and for a bucket given as an ARN, where path-style addressing cannot be used.
 
 ### Changed
 
+- An additional checksum (CRC64NVME, full object checksum) is now used by default with Amazon S3, without any option.
+  Previously, an additional checksum was used only with `--additional-checksum-algorithm` /
+  `--enable-additional-checksum` (or with S3 Express One Zone).
+    - Local to S3: the object is uploaded with CRC64NVME, and the checksum calculated from the local file is compared
+      with the one S3 returns.
+    - S3 to S3: the target object is uploaded with CRC64NVME, and it is compared with the checksum of the source
+      object if the source object has a CRC64NVME checksum.
+    - S3 to Local: if the source object has a full object checksum, it is compared with the checksum calculated from
+      the downloaded file.
+    - A source object without a comparable checksum (no additional checksum, another algorithm, or a composite
+      checksum) is transferred without additional checksum verification and without a warning. A composite checksum
+      is still verified with `--enable-additional-checksum`, so a default sync does not need
+      `s3:GetObjectAttributes`.
+    - The default is not used when `--disable-default-checksum` or `--additional-checksum-algorithm` is specified, or
+      when a custom endpoint is used for the source or the target (`--source-endpoint-url`/`--target-endpoint-url`,
+      `AWS_ENDPOINT_URL`/`AWS_ENDPOINT_URL_S3`, or `endpoint_url` in the profile), because S3-compatible storage may
+      not support CRC64NVME. Checksum options given explicitly are kept.
+    - S3 Express One Zone keeps its own default (`--disable-express-one-zone-additional-checksum`).
+- A full object checksum (CRC64NVME) mismatch now fails the sync with an error. Previously, it was reported as a
+  warning. This also applies when `--additional-checksum-algorithm CRC64NVME` is specified explicitly. A local source
+  file that was modified during the transfer (its modification time or size has changed) is reported with a warning
+  instead (an error with `--warn-as-error`) and does not fail the whole sync. The upload is already committed at that
+  point, so the object in the target storage does not match the source and is not synced on the next run by default:
+  it needs a re-sync.
+- `--disable-additional-checksum-verify` no longer requires `--additional-checksum-algorithm`, so that it can be used
+  with the default additional checksum: the object is uploaded with CRC64NVME, but the checksum is not verified.
+  It also disables the additional checksum verification of a downloaded file (S3 to Local).
+- With `--server-side-copy`, the `CopyObject` request of an object below the multipart threshold is now sent with
+  `x-amz-copy-source-if-match` of the ETag that `HeadObject` returned, like the `UploadPartCopy` requests of a
+  multipart upload. If the source object has been overwritten in between, it is skipped with a warning (an error with
+  `--warn-as-error`) and synced on the next run, instead of failing the sync with a CRC64NVME mismatch.
+  `--disable-multipart-source-if-match` also disables this, and `--copy-source-if-match` still takes precedence.
+- The warning for an S3 source object that is skipped because it was modified after it was listed now mentions
+  `--disable-multipart-source-if-match`, because a storage that rejects `If-Match` causes the same skip on every run.
 - [Breaking change] The following options are no longer read from environment variables. Their variable names are
   too generic: a shell, a CI system or another tool may set them for an unrelated purpose, which could silently
   change what s3sync does (e.g. `DELETE=true` enabled `--delete`). Set these options on the command line instead.
@@ -31,6 +71,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - `--metadata` (`METADATA`), `--tagging` (`TAGGING`), `--acl` (`ACL`), `--sse` (`SSE`)
 
   All other options are still read from their environment variables.
+
+### Fixed
+
+- Fixed `--source-profile` / `--target-profile` being used only for the credentials and the region. The other
+  settings of the profile, such as `endpoint_url` in the `[services ...]` section the profile refers to, were read
+  from the default profile, so a profile for an S3-compatible storage did not work without
+  `--source-endpoint-url` / `--target-endpoint-url`. The other SDK settings of the specified profile (e.g.
+  `use_fips_endpoint`, `use_dualstack_endpoint`) now take effect as well.
 
 ## [1.65.0] - 2026-12-06
 

@@ -18,7 +18,13 @@ mod tests {
 
         let config = build_config_from_args(args).unwrap();
 
-        assert!(config.additional_checksum_algorithm.is_none());
+        assert!(config.enable_default_checksum);
+        assert_eq!(
+            config.additional_checksum_algorithm,
+            Some(ChecksumAlgorithm::Crc64Nvme)
+        );
+        assert_eq!(config.additional_checksum_mode, Some(ChecksumMode::Enabled));
+        assert_eq!(config.full_object_checksum, true);
     }
 
     #[test]

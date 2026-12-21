@@ -55,7 +55,9 @@ correctly.
   An object that exists in the local disk is read from the disk and compared with the checksum in the source or
   target.  
   In the case of S3 to S3, s3sync simply compares ETags that are calculated by S3.  
-  Optionally, s3sync can also calculate and compare additional checksum(SHA256/SHA1/CRC32/CRC32C/CRC64NVME/MD5/SHA512/XXHASH128/XXHASH3/XXHASH64) for each
+  With Amazon S3, s3sync also uses an additional checksum (CRC64NVME, full object) by default: it is stored with each
+  uploaded object and verified. A CRC64NVME mismatch fails the sync.  
+  Optionally, s3sync can also calculate and compare another additional checksum(CRC64NVME/CRC32/CRC32C/SHA1/SHA256/SHA512/MD5/XXHASH64/XXHASH3/XXHASH128) for each
   object.
 
   s3sync always shows the integrity check result, so you can verify that the synchronization was successful.
@@ -85,7 +87,7 @@ correctly.
     - Modified time based (default)
     - Size-based
     - ETag(MD5 or equivalent) based
-    - Additional checksum(SHA256/SHA1/CRC32/CRC32C/CRC64NVME/MD5/SHA512/XXHASH128/XXHASH3/XXHASH64) based
+    - Additional checksum(CRC64NVME/CRC32/CRC32C/SHA1/SHA256/SHA512/MD5/XXHASH64/XXHASH3/XXHASH128) based
 
 - Easy to use  
   s3sync is designed to be easy to use.  
@@ -323,7 +325,8 @@ s3sync targets **Amazon S3** as its primary platform and is optimized for Amazon
 S3-compatible storage (MinIO, Cloudflare R2, Backblaze B2, Wasabi, Ceph RGW, DigitalOcean Spaces, IBM COS, and similar)
 is supported on a **best-effort basis**. Such services are generally usable via `--source-endpoint-url` /
 `--target-endpoint-url` (and `--source-force-path-style` / `--target-force-path-style` when path-style addressing is
-required), but they are not part of the official test matrix, so behavior can differ between services and change
+required; `endpoint_url` and `s3.addressing_style = path` of the AWS CLI profile are honored as well), but they are
+not part of the official test matrix, so behavior can differ between services and change
 between releases.
 
 This is a structural consequence of building on `aws-sdk-rust`, which is generated from AWS service models and assumes

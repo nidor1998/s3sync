@@ -7,7 +7,9 @@ use crate::storage::{
     verify_ranged_get_object_output,
 };
 use crate::types::SyncStatistics::{SyncComplete, SyncDelete, SyncError, SyncSkip, SyncWarning};
-use crate::types::error::{S3syncError, is_source_object_modified_error};
+use crate::types::error::{
+    S3syncError, is_source_object_modified_during_upload_error, is_source_object_modified_error,
+};
 use crate::types::event_callback::{EventData, EventType};
 use crate::types::{
     ANNOTATION_SYNC_REPORT_LOG_NAME, AnnotationMap, METADATA_SYNC_REPORT_LOG_NAME,
@@ -207,8 +209,15 @@ impl ObjectSyncer {
                 }
 
                 // A retry compares the object with the same listing, so it cannot succeed. The
-                // modified object is synced on the next run.
-                if is_source_object_modified_error(&e) {
+                // modified object is synced on the next run, unless the modification was only
+                // detected after the upload was committed: then the object in the target storage
+                // is newer than the source, and it needs a re-sync.
+                let hint_disable_source_if_match =
+                    !self.base.source.as_ref().unwrap().is_local_storage()
+                        && !self.base.config.disable_multipart_source_if_match;
+                if let Some(message) =
+                    source_object_modified_warning_message(&e, hint_disable_source_if_match)
+                {
                     self.base
                         .send_stats(SyncWarning {
                             key: key.to_string(),
@@ -216,8 +225,6 @@ impl ObjectSyncer {
                         .await;
                     self.base.set_warning();
 
-                    let message = "the source object was modified after it was listed. skipping. \
-                                   it will be synced on the next run.";
                     warn!(
                         worker_index = self.worker_index,
                         key = key,
@@ -927,7 +934,7 @@ impl ObjectSyncer {
                         object.clone(),
                         object.checksum_algorithm(),
                     )
-                    .await;
+                    .await?;
 
                 let object_checksum = self
                     .build_object_checksum(
@@ -1363,7 +1370,9 @@ impl ObjectSyncer {
     async fn handle_put_object_error(&self, key: &str, e: Error) -> Result<()> {
         // The modified-source and force-retry branches of sync_object_with_force_retry() record
         // the warning and emit the event, so do not record it twice.
-        if is_source_object_modified_error(&e) || is_force_retryable_error(&e) {
+        if source_object_modified_warning_message(&e, false).is_some()
+            || is_force_retryable_error(&e)
+        {
             return Err(e);
         }
 
@@ -1545,6 +1554,12 @@ impl ObjectSyncer {
         source_final_checksum: Option<String>,
         source_checksum_algorithm: Option<&[ChecksumAlgorithm]>,
     ) -> Option<String> {
+        // build_object_checksum() handles such an object as if it had no additional checksum,
+        // so there is no algorithm or object parts to verify its checksum with.
+        if self.skip_composite_checksum(&source_final_checksum) {
+            return None;
+        }
+
         // A local source calculates the checksum with the target algorithm, and a local target
         // calculates the checksum of the file with the source algorithm.
         if self.base.source.as_ref().unwrap().is_local_storage()
@@ -1561,6 +1576,16 @@ impl ObjectSyncer {
         } else {
             None
         }
+    }
+
+    /// Returns whether the checksum of the source object is left unverified because the checksum
+    /// mode was only enabled by default and the checksum is not a full object checksum.
+    ///
+    /// A composite checksum needs the object parts from GetObjectAttributes, which a default
+    /// sync must not require (s3:GetObjectAttributes may not be granted).
+    fn skip_composite_checksum(&self, source_final_checksum: &Option<String>) -> bool {
+        self.base.config.additional_checksum_mode_by_default
+            && !is_full_object_checksum(source_final_checksum)
     }
 
     /// Returns the algorithm that the final checksum of an S3 source object is read with.
@@ -1585,17 +1610,19 @@ impl ObjectSyncer {
         range: Option<String>,
         object: S3syncObject,
         checksum_algorithm: Option<&[ChecksumAlgorithm]>,
-    ) -> Option<String> {
+    ) -> Result<Option<String>> {
         // If the object is from local storage, we can get the additional checksum directly.
         if self.base.source.as_ref().unwrap().is_local_storage() {
-            return get_additional_checksum(
+            return Ok(get_additional_checksum(
                 get_object_output,
                 self.base.config.additional_checksum_algorithm.clone(),
-            );
+            ));
         }
 
         // If additional_checksum_mode is not set in remote storage, we cannot get the final checksum.
-        self.base.config.additional_checksum_mode.as_ref()?;
+        if self.base.config.additional_checksum_mode.is_none() {
+            return Ok(None);
+        }
 
         let additional_checksum_algorithm = self.source_checksum_algorithm(checksum_algorithm);
 
@@ -1603,7 +1630,10 @@ impl ObjectSyncer {
         // It is the checksum of the source algorithm, like the one of the head object below:
         // whether it is a full object checksum decides whether the object has object parts.
         if range.is_none() {
-            return get_additional_checksum(get_object_output, additional_checksum_algorithm);
+            return Ok(get_additional_checksum(
+                get_object_output,
+                additional_checksum_algorithm,
+            ));
         }
 
         // if range option is specified, we need to get the final checksum from the head object.
@@ -1651,13 +1681,33 @@ impl ObjectSyncer {
                 .await;
             self.base.set_warning();
 
-            return None;
+            return Ok(None);
         }
 
-        get_additional_checksum_with_head_object(
-            &head_object_result.unwrap(),
+        let head_object_output = head_object_result.unwrap();
+
+        // The HeadObject request is not pinned to the object of the first chunk. If the source
+        // object was overwritten in between, its checksum is not the one of the downloaded body.
+        let first_chunk_e_tag = normalize_e_tag(&get_object_output.e_tag().map(str::to_string));
+        let head_object_e_tag = normalize_e_tag(&head_object_output.e_tag().map(str::to_string));
+        if first_chunk_e_tag.is_some()
+            && head_object_e_tag.is_some()
+            && first_chunk_e_tag != head_object_e_tag
+        {
+            debug!(
+                worker_index = self.worker_index,
+                key = object.key(),
+                first_chunk_e_tag = first_chunk_e_tag,
+                head_object_e_tag = head_object_e_tag,
+                "the ETag of the source object has changed since the first chunk was downloaded."
+            );
+            return Err(anyhow!(S3syncError::SourceObjectModified));
+        }
+
+        Ok(get_additional_checksum_with_head_object(
+            &head_object_output,
             additional_checksum_algorithm,
-        )
+        ))
     }
 
     async fn get_first_chunk_range(&self, object: S3syncObject) -> Result<Option<String>> {
@@ -1899,12 +1949,22 @@ impl ObjectSyncer {
             None
         };
 
-        // If additional_checksum_mode is not set, do not build object checksum regardless of the existence of checksum.
-        let checksum_algorithm = if self.base.config.additional_checksum_mode.is_none() {
+        // If the checksum mode was only enabled by default, only a full object checksum is
+        // verified: a composite checksum is handled as if the object had no additional checksum.
+        let skip_composite_checksum = self.skip_composite_checksum(&final_checksum);
+        let additional_checksum_algorithm = if skip_composite_checksum {
             None
         } else {
-            checksum_algorithm
+            additional_checksum_algorithm
         };
+
+        // If additional_checksum_mode is not set, do not build object checksum regardless of the existence of checksum.
+        let checksum_algorithm =
+            if self.base.config.additional_checksum_mode.is_none() || skip_composite_checksum {
+                None
+            } else {
+                checksum_algorithm
+            };
 
         let object_parts = self
             .get_object_parts_if_necessary(
@@ -2721,6 +2781,50 @@ fn event_source_version_id(object: &S3syncObject) -> Option<String> {
         S3syncObject::PackedVersions(_) => None,
         _ => object.version_id().map(|version_id| version_id.to_string()),
     }
+}
+
+/// Returns the warning for a source object that was modified during the sync, or `None` for any
+/// other error.
+///
+/// A modification detected before the upload is committed leaves the target as it was, so the
+/// object is skipped and synced on the next run. A modification that is only detected after the
+/// upload is committed leaves an object in the target storage that does not match the source and
+/// is newer than it, so the next run does not sync it by default.
+///
+/// A source storage that rejects If-Match (x-amz-copy-source-if-match) answers 412 to every pinned
+/// request, which looks like a modification on every run. With `hint_disable_source_if_match`, the
+/// warning for a skipped object names the option that stops pinning. It is for an S3 source
+/// without --disable-multipart-source-if-match.
+fn source_object_modified_warning_message(
+    e: &Error,
+    hint_disable_source_if_match: bool,
+) -> Option<&'static str> {
+    if is_source_object_modified_error(e) {
+        if hint_disable_source_if_match {
+            return Some(
+                "the source object was modified after it was listed. skipping. \
+                 it will be synced on the next run. \
+                 if the source storage always rejects If-Match (x-amz-copy-source-if-match), \
+                 use --disable-multipart-source-if-match.",
+            );
+        }
+
+        return Some(
+            "the source object was modified after it was listed. skipping. \
+             it will be synced on the next run.",
+        );
+    }
+
+    if is_source_object_modified_during_upload_error(e) {
+        return Some(
+            "the source object was modified during the transfer. \
+             the object in the target storage does not match the source. \
+             it is newer than the source, so it is not synced on the next run by default. \
+             it needs a re-sync.",
+        );
+    }
+
+    None
 }
 
 fn is_force_retryable_error(e: &Error) -> bool {
@@ -4641,7 +4745,8 @@ mod tests {
                 object.clone(),
                 object.checksum_algorithm(),
             )
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(final_checksum, Some("ZfX5vT9m/o8=".to_string()));
         assert!(is_full_object_checksum(&final_checksum));
@@ -4675,7 +4780,8 @@ mod tests {
                 object.clone(),
                 object.checksum_algorithm(),
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(final_checksum, Some("ZfX5vT9m/o8=".to_string()));
 
         // But it cannot be compared with the SHA256 checksum of the target object.
@@ -4715,7 +4821,8 @@ mod tests {
                 object.clone(),
                 object.checksum_algorithm(),
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(
             final_checksum,
             Some("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=".to_string())
@@ -4762,7 +4869,7 @@ mod tests {
             checksum
         );
 
-        // Without a target algorithm, there is no target checksum to compare with.
+        // Without a target algorithm, default checksum algorithm is used for verification.
         let config = build_checksum_test_config(&[
             "--enable-additional-checksum",
             "s3://source-bucket",
@@ -4772,11 +4879,11 @@ mod tests {
         assert_eq!(
             syncer
                 .source_checksum_to_verify(checksum.clone(), Some(&[ChecksumAlgorithm::Crc64Nvme])),
-            None
+            Some("ZfX5vT9m/o8=".to_string())
         );
         assert_eq!(
             syncer.source_checksum_to_verify(checksum.clone(), None),
-            None
+            Some("ZfX5vT9m/o8=".to_string())
         );
 
         // A local target verifies the file with the source algorithm.
@@ -4805,6 +4912,90 @@ mod tests {
         assert_eq!(
             syncer.source_checksum_to_verify(checksum.clone(), None),
             checksum
+        );
+    }
+
+    // With the checksum mode enabled only by default, build_object_checksum() handles an object
+    // with a composite checksum as if it had no additional checksum, so there must be no source
+    // checksum to verify either: a local target would look for the algorithm of that checksum.
+    #[tokio::test]
+    async fn source_checksum_to_verify_skips_composite_checksum_with_mode_enabled_by_default() {
+        init_dummy_tracing_subscriber();
+
+        let composite_checksum = Some("47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=-2".to_string());
+        let full_object_checksum = Some("ZfX5vT9m/o8=".to_string());
+
+        let target_dir = tempfile::tempdir().unwrap();
+        let target_path: &'static str =
+            Box::leak(format!("{}/", target_dir.path().to_str().unwrap()).into_boxed_str());
+
+        let config = build_checksum_test_config(&["s3://source-bucket", target_path]);
+        assert!(config.additional_checksum_mode_by_default);
+        let syncer = build_local_object_syncer(config, None).await;
+        assert_eq!(
+            syncer.source_checksum_to_verify(
+                composite_checksum.clone(),
+                Some(&[ChecksumAlgorithm::Sha256])
+            ),
+            None
+        );
+        assert_eq!(
+            syncer.source_checksum_to_verify(
+                full_object_checksum.clone(),
+                Some(&[ChecksumAlgorithm::Crc64Nvme])
+            ),
+            full_object_checksum
+        );
+
+        // An S3 target uploads with its own part sizes, so without the object parts of the
+        // source its composite checksum never matches the one of the source object.
+        let config = build_checksum_test_config(&[
+            "--additional-checksum-algorithm",
+            "SHA256",
+            "s3://source-bucket",
+            "s3://target-bucket",
+        ]);
+        assert!(config.additional_checksum_mode_by_default);
+        let syncer = build_local_object_syncer(config, None).await;
+        assert_eq!(
+            syncer.source_checksum_to_verify(
+                composite_checksum.clone(),
+                Some(&[ChecksumAlgorithm::Sha256])
+            ),
+            None
+        );
+
+        let config = build_checksum_test_config(&[
+            "--enable-additional-checksum",
+            "--additional-checksum-algorithm",
+            "SHA256",
+            "s3://source-bucket",
+            "s3://target-bucket",
+        ]);
+        assert!(!config.additional_checksum_mode_by_default);
+        let syncer = build_local_object_syncer(config, None).await;
+        assert_eq!(
+            syncer.source_checksum_to_verify(
+                composite_checksum.clone(),
+                Some(&[ChecksumAlgorithm::Sha256])
+            ),
+            composite_checksum
+        );
+
+        // With --enable-additional-checksum, a composite checksum is still verified.
+        let config = build_checksum_test_config(&[
+            "--enable-additional-checksum",
+            "s3://source-bucket",
+            target_path,
+        ]);
+        assert!(!config.additional_checksum_mode_by_default);
+        let syncer = build_local_object_syncer(config, None).await;
+        assert_eq!(
+            syncer.source_checksum_to_verify(
+                composite_checksum.clone(),
+                Some(&[ChecksumAlgorithm::Sha256])
+            ),
+            composite_checksum
         );
     }
 
@@ -4879,6 +5070,17 @@ mod tests {
         ObjectSyncer,
         async_channel::Receiver<crate::types::SyncStatistics>,
     ) {
+        build_fake_s3_object_syncer_with(fake_s3, extra_args, |_| {}).await
+    }
+
+    async fn build_fake_s3_object_syncer_with(
+        fake_s3: &crate::storage::s3::fake_s3::FakeS3,
+        extra_args: &[&str],
+        modify_config: impl FnOnce(&mut Config),
+    ) -> (
+        ObjectSyncer,
+        async_channel::Receiver<crate::types::SyncStatistics>,
+    ) {
         let mut args = vec![
             "s3sync",
             "--source-access-key",
@@ -4904,7 +5106,8 @@ mod tests {
         ];
         args.extend_from_slice(extra_args);
         args.extend_from_slice(&["s3://source-bucket", "s3://target-bucket"]);
-        let config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        let mut config = Config::try_from(parse_from_args(args).unwrap()).unwrap();
+        modify_config(&mut config);
 
         let cancellation_token = create_pipeline_cancellation_token();
         let (stats_sender, stats_receiver) = async_channel::unbounded();
@@ -4945,6 +5148,130 @@ mod tests {
     ) -> bool {
         std::iter::from_fn(|| stats_receiver.try_recv().ok())
             .any(|stats| matches!(stats, SyncWarning { .. }))
+    }
+
+    const OBJECT_PARTS_ATTRIBUTES: &str = "<GetObjectAttributesResponse><ObjectParts>\
+         <PartsCount>2</PartsCount><IsTruncated>false</IsTruncated>\
+         <Part><PartNumber>1</PartNumber><Size>5242880</Size></Part>\
+         <Part><PartNumber>2</PartNumber><Size>1048576</Size></Part>\
+         </ObjectParts></GetObjectAttributesResponse>";
+    const COMPOSITE_SHA256: &str = "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=-2";
+
+    fn composite_sha256_get_object_output() -> GetObjectOutput {
+        GetObjectOutput::builder()
+            .e_tag(MULTIPART_E_TAG)
+            .content_length(6 * 1024 * 1024)
+            .checksum_sha256(COMPOSITE_SHA256)
+            .build()
+    }
+
+    // With the checksum mode enabled only by default, a composite checksum is not verified, so
+    // a default sync does not call GetObjectAttributes.
+    #[tokio::test]
+    async fn build_object_checksum_skips_composite_checksum_with_mode_enabled_by_default() {
+        use crate::storage::s3::fake_s3::FakeS3;
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start(|_| (403, "<Error><Code>AccessDenied</Code></Error>")).await;
+        // The fake endpoint turns the defaults off, so the state of a default sync is set directly.
+        let (syncer, _stats_receiver) = build_fake_s3_object_syncer_with(&fake_s3, &[], |config| {
+            config.additional_checksum_mode = Some(aws_sdk_s3::types::ChecksumMode::Enabled);
+            config.additional_checksum_mode_by_default = true;
+        })
+        .await;
+
+        let object_checksum = syncer
+            .build_object_checksum(
+                "key",
+                &composite_sha256_get_object_output(),
+                Some(&[ChecksumAlgorithm::Sha256]),
+                Some(COMPOSITE_SHA256.to_string()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(object_checksum.checksum_algorithm, None);
+        assert_eq!(object_checksum.final_checksum, None);
+        assert!(object_checksum.object_parts.is_none());
+        assert!(fake_s3.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn build_object_checksum_keeps_full_object_checksum_with_mode_enabled_by_default() {
+        use crate::storage::s3::fake_s3::FakeS3;
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start(|_| (403, "<Error><Code>AccessDenied</Code></Error>")).await;
+        let (syncer, _stats_receiver) = build_fake_s3_object_syncer_with(&fake_s3, &[], |config| {
+            config.additional_checksum_mode = Some(aws_sdk_s3::types::ChecksumMode::Enabled);
+            config.additional_checksum_mode_by_default = true;
+        })
+        .await;
+
+        let get_object_output = GetObjectOutput::builder()
+            .e_tag(MULTIPART_E_TAG)
+            .content_length(6 * 1024 * 1024)
+            .checksum_crc64_nvme("ZfX5vT9m/o8=")
+            .build();
+
+        let object_checksum = syncer
+            .build_object_checksum(
+                "key",
+                &get_object_output,
+                Some(&[ChecksumAlgorithm::Crc64Nvme]),
+                Some("ZfX5vT9m/o8=".to_string()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            object_checksum.checksum_algorithm,
+            Some(ChecksumAlgorithm::Crc64Nvme)
+        );
+        assert_eq!(
+            object_checksum.final_checksum,
+            Some("ZfX5vT9m/o8=".to_string())
+        );
+        assert!(fake_s3.requests().is_empty());
+    }
+
+    // With --enable-additional-checksum, a composite checksum is still verified with the object
+    // parts from GetObjectAttributes.
+    #[tokio::test]
+    async fn build_object_checksum_keeps_composite_checksum_with_explicit_mode() {
+        use crate::storage::s3::fake_s3::FakeS3;
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start(|_| (200, OBJECT_PARTS_ATTRIBUTES)).await;
+        let (syncer, _stats_receiver) =
+            build_fake_s3_object_syncer(&fake_s3, &["--enable-additional-checksum"]).await;
+
+        let object_checksum = syncer
+            .build_object_checksum(
+                "key",
+                &composite_sha256_get_object_output(),
+                Some(&[ChecksumAlgorithm::Sha256]),
+                Some(COMPOSITE_SHA256.to_string()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            object_checksum.checksum_algorithm,
+            Some(ChecksumAlgorithm::Sha256)
+        );
+        assert_eq!(
+            object_checksum.final_checksum,
+            Some(COMPOSITE_SHA256.to_string())
+        );
+        assert_eq!(object_checksum.object_parts.unwrap().len(), 2);
+        assert_eq!(fake_s3.requests().len(), 1);
     }
 
     // A multipart upload object always has object parts, so no object parts means that the
@@ -5115,7 +5442,8 @@ mod tests {
                 object.clone(),
                 object.checksum_algorithm(),
             )
-            .await;
+            .await
+            .unwrap();
 
         assert_eq!(final_checksum, None);
         assert!(
@@ -5126,6 +5454,80 @@ mod tests {
         );
         assert!(has_sync_warning(&stats_receiver));
         assert_eq!(fake_s3.requests()[0].method, "HEAD");
+    }
+
+    // With a ranged download, the final checksum is read with HeadObject. If the source object
+    // was overwritten after the first chunk was downloaded, the checksum is not the one of the
+    // downloaded body, so the object is skipped as modified.
+    #[tokio::test]
+    async fn get_final_checksum_with_range_detects_modified_source() {
+        use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start_with(|_| {
+            FakeResponse::xml(200, "")
+                .with_header("ETag", "\"ffffffffffffffffffffffffffffffff\"")
+                .with_header("x-amz-checksum-crc64nvme", "AAAAAAAAAAA=")
+                .with_header("x-amz-checksum-type", "FULL_OBJECT")
+        })
+        .await;
+        let (syncer, _stats_receiver) =
+            build_fake_s3_object_syncer(&fake_s3, &["--enable-additional-checksum"]).await;
+
+        let get_object_output = GetObjectOutput::builder()
+            .e_tag("\"0123456789abcdef0123456789abcdef\"")
+            .build();
+        let object = crc64nvme_source_object();
+
+        let error = syncer
+            .get_final_checksum(
+                &get_object_output,
+                Some("bytes=0-5242879".to_string()),
+                object.clone(),
+                object.checksum_algorithm(),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<S3syncError>(),
+            Some(&S3syncError::SourceObjectModified)
+        );
+    }
+
+    #[tokio::test]
+    async fn get_final_checksum_with_range_returns_head_object_checksum() {
+        use crate::storage::s3::fake_s3::{FakeResponse, FakeS3};
+
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start_with(|_| {
+            FakeResponse::xml(200, "")
+                .with_header("ETag", "\"0123456789abcdef0123456789abcdef\"")
+                .with_header("x-amz-checksum-crc64nvme", "ZfX5vT9m/o8=")
+                .with_header("x-amz-checksum-type", "FULL_OBJECT")
+        })
+        .await;
+        let (syncer, _stats_receiver) =
+            build_fake_s3_object_syncer(&fake_s3, &["--enable-additional-checksum"]).await;
+
+        let get_object_output = GetObjectOutput::builder()
+            .e_tag("\"0123456789abcdef0123456789abcdef\"")
+            .build();
+        let object = crc64nvme_source_object();
+
+        let final_checksum = syncer
+            .get_final_checksum(
+                &get_object_output,
+                Some("bytes=0-5242879".to_string()),
+                object.clone(),
+                object.checksum_algorithm(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(final_checksum, Some("ZfX5vT9m/o8=".to_string()));
     }
 
     // Answers ListObjectAnnotations of the source with no annotations, and that of the target
@@ -5376,6 +5778,67 @@ mod tests {
 
         assert!(is_source_object_modified_error(&result.unwrap_err()));
         assert!(!has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn handle_put_object_error_source_object_modified_during_upload_records_no_warning() {
+        init_dummy_tracing_subscriber();
+
+        let (syncer, has_warning) = create_object_syncer_for_put_object_error_test(false).await;
+
+        let result = syncer
+            .handle_put_object_error(
+                "key",
+                anyhow!(S3syncError::SourceObjectModifiedDuringUpload),
+            )
+            .await;
+
+        assert!(is_source_object_modified_during_upload_error(
+            &result.unwrap_err()
+        ));
+        assert!(!has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn source_object_modified_warning_message_test() {
+        let skipped = source_object_modified_warning_message(
+            &anyhow!(S3syncError::SourceObjectModified),
+            false,
+        )
+        .unwrap();
+        assert!(skipped.contains("it will be synced on the next run"));
+        assert!(!skipped.contains("--disable-multipart-source-if-match"));
+
+        // A storage that rejects the pinned requests is skipped on every run, so the warning
+        // must name the option that stops pinning.
+        let skipped_with_hint = source_object_modified_warning_message(
+            &anyhow!(S3syncError::SourceObjectModified),
+            true,
+        )
+        .unwrap();
+        assert!(skipped_with_hint.contains("it will be synced on the next run"));
+        assert!(skipped_with_hint.contains("--disable-multipart-source-if-match"));
+
+        // The upload is already committed, so the message must not promise the next run.
+        let needs_resync = source_object_modified_warning_message(
+            &anyhow!(S3syncError::SourceObjectModifiedDuringUpload),
+            true,
+        )
+        .unwrap();
+        assert!(!needs_resync.contains("skipping"));
+        assert!(!needs_resync.contains("it will be synced on the next run"));
+        assert!(needs_resync.contains("re-sync"));
+
+        assert!(!needs_resync.contains("--disable-multipart-source-if-match"));
+
+        assert!(source_object_modified_warning_message(&anyhow!("other error"), true).is_none());
+        assert!(
+            source_object_modified_warning_message(
+                &anyhow!(S3syncError::DownloadForceRetryableError),
+                true
+            )
+            .is_none()
+        );
     }
 
     #[tokio::test]

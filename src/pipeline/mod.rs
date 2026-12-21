@@ -60,7 +60,9 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-    pub async fn new(config: Config, cancellation_token: PipelineCancellationToken) -> Self {
+    pub async fn new(mut config: Config, cancellation_token: PipelineCancellationToken) -> Self {
+        config.disable_default_checksum_if_custom_endpoint().await;
+
         let has_warning = Arc::new(AtomicBool::new(false));
         let (stats_sender, stats_receiver) = async_channel::unbounded();
         let StoragePair { source, target } = storage_factory::create_storage_pair(

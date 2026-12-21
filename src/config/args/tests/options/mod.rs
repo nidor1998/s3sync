@@ -16,6 +16,7 @@ mod check_mtime_and_etag;
 mod copy_source_if_match;
 mod disable_additional_checksum_verify;
 mod disable_content_md5_header;
+mod disable_default_checksum;
 mod disable_etag_verify;
 mod disable_multipart_source_if_match;
 mod disable_multipart_verify;

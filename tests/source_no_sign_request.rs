@@ -36,6 +36,7 @@ mod tests {
             let source_bucket_url = format!("s3://{}", bucket);
             let args = vec![
                 "s3sync",
+                "--disable-default-checksum",
                 "--source-no-sign-request",
                 "--source-region",
                 REGION,

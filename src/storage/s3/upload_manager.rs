@@ -5,6 +5,7 @@ use aws_sdk_s3::Client;
 use aws_sdk_s3::error::SdkError;
 use aws_sdk_s3::operation::abort_multipart_upload::AbortMultipartUploadOutput;
 use aws_sdk_s3::operation::complete_multipart_upload::CompleteMultipartUploadOutput;
+use aws_sdk_s3::operation::copy_object::CopyObjectError;
 use aws_sdk_s3::operation::get_object::GetObjectOutput;
 use aws_sdk_s3::operation::put_object::PutObjectOutput;
 use aws_sdk_s3::operation::put_object::builders::PutObjectOutputBuilder;
@@ -31,6 +32,7 @@ use crate::config::Config;
 use crate::storage;
 use crate::storage::checksum::AdditionalChecksum;
 use crate::storage::e_tag_verify::{generate_e_tag_hash, is_multipart_upload_e_tag};
+use crate::storage::s3::get_additional_checksum_algorithm;
 use crate::storage::{
     Storage, convert_copy_to_put_object_output, convert_copy_to_upload_part_output,
     convert_to_buf_byte_stream_with_callback, verify_ranged_get_object_output,
@@ -41,7 +43,8 @@ use crate::types::event_callback::{EventData, EventType};
 use crate::types::preprocess_callback::{UploadMetadata, is_callback_cancelled};
 use crate::types::token::PipelineCancellationToken;
 use crate::types::{
-    S3SYNC_ORIGIN_LAST_MODIFIED_METADATA_KEY, S3SYNC_ORIGIN_VERSION_ID_METADATA_KEY, SyncStatistics,
+    S3SYNC_ORIGIN_LAST_MODIFIED_METADATA_KEY, S3SYNC_ORIGIN_VERSION_ID_METADATA_KEY,
+    SseCustomerKey, SyncStatistics,
 };
 
 const MISMATCH_WARNING_WITH_HELP: &str = "mismatch. object in the target storage may be corrupted. \
@@ -157,6 +160,7 @@ pub struct UploadManager {
     source_key: String,
     source_total_size: u64,
     source_additional_checksum: Option<String>,
+    source_additional_checksum_algorithm: Option<ChecksumAlgorithm>,
     if_match: Option<String>,
     if_none_match: Option<String>,
     copy_source_if_match: Option<String>,
@@ -178,6 +182,7 @@ impl UploadManager {
         source_key: String,
         source_total_size: u64,
         source_additional_checksum: Option<String>,
+        source_additional_checksum_algorithm: Option<ChecksumAlgorithm>,
         if_match: Option<String>,
         if_none_match: Option<String>,
         copy_source_if_match: Option<String>,
@@ -197,6 +202,7 @@ impl UploadManager {
             source_key,
             source_total_size,
             source_additional_checksum,
+            source_additional_checksum_algorithm,
             if_match,
             if_none_match,
             copy_source_if_match,
@@ -566,7 +572,8 @@ impl UploadManager {
             .e_tag()
             .map(|e_tag| e_tag.to_string());
         let source_local_storage = source_e_tag.is_none();
-        let source_checksum = self.source_additional_checksum.clone();
+        let mut source_checksum = self.source_additional_checksum.clone();
+        let source_checksum_algorithm = self.source_additional_checksum_algorithm.clone();
         let source_storage_class = get_object_output_first_chunk.storage_class().cloned();
         let source_version_id = get_object_output_first_chunk
             .version_id()
@@ -682,6 +689,13 @@ impl UploadManager {
                 self.config.additional_checksum_algorithm.clone(),
             );
 
+            if self.config.enable_default_checksum
+                && !source_local_storage
+                && source_checksum_algorithm != Some(ChecksumAlgorithm::Crc64Nvme)
+            {
+                source_checksum = None;
+            }
+
             self.validate_checksum(
                 key,
                 source_checksum,
@@ -698,7 +712,7 @@ impl UploadManager {
                 self.source_total_size,
                 self.source_total_size, // Assuming the size is the same as source
             )
-            .await;
+            .await?;
         }
 
         Ok(PutObjectOutput::builder()
@@ -1872,12 +1886,18 @@ impl UploadManager {
         let source_remote_storage = get_object_output.e_tag().is_some();
         let source_e_tag = get_object_output.e_tag().map(|e_tag| e_tag.to_string());
         let source_local_storage = source_e_tag.is_none();
-        let source_checksum = self.source_additional_checksum.clone();
+        let mut source_checksum = self.source_additional_checksum.clone();
         let source_storage_class = get_object_output.storage_class().cloned();
         let source_version_id = get_object_output.version_id().map(|v| v.to_string());
         let source_last_modified = get_object_output.last_modified().copied();
 
         let full_object_checksum = self.config.full_object_checksum;
+        // A ranged GetObject of the first chunk carries no checksum of the whole object, so the
+        // algorithm the source checksum was read with comes first, like in multipart_upload().
+        let source_checksum_algorithm = self
+            .source_additional_checksum_algorithm
+            .clone()
+            .or_else(|| get_additional_checksum_algorithm(&get_object_output));
 
         let buffer = if !self.config.server_side_copy {
             // The source object may have been overwritten after it was listed. Then the body is
@@ -2138,6 +2158,23 @@ impl UploadManager {
             let copy_source = self
                 .source
                 .generate_copy_source_key(self.source_key.as_ref(), source_version_id.clone());
+            // The source object may have been overwritten after HeadObject. Then the copy is not
+            // the object whose checksum is verified below, so the copy is pinned to the ETag of
+            // HeadObject, like the part copies of a multipart upload, unless
+            // --copy-source-if-match already pins it to the listed ETag.
+            let pinned_source_e_tag = if self.config.disable_multipart_source_if_match {
+                None
+            } else {
+                source_e_tag.clone()
+            };
+            // A 412 to the ETag of --copy-source-if-match fails as before. With --if-match or
+            // --if-none-match, a 412 may also come from the target object, so it is not handled
+            // as a modification of the source object.
+            let pinned_to_head_object = self.copy_source_if_match.is_none()
+                && pinned_source_e_tag.is_some()
+                && self.if_match.is_none()
+                && self.if_none_match.is_none();
+            let copy_source_if_match = self.copy_source_if_match.clone().or(pinned_source_e_tag);
             let copy_object_output = self
                 .client
                 .copy_object()
@@ -2167,11 +2204,12 @@ impl UploadManager {
                 .set_copy_source_sse_customer_key_md5(self.config.source_sse_c_key_md5.clone())
                 .set_acl(upload_metadata.acl)
                 .set_checksum_algorithm(self.config.additional_checksum_algorithm.as_ref().cloned())
-                .set_copy_source_if_match(self.copy_source_if_match.clone())
+                .set_copy_source_if_match(copy_source_if_match)
                 .set_if_match(self.if_match.clone())
                 .set_if_none_match(self.if_none_match.clone())
                 .send()
-                .await?;
+                .await
+                .map_err(|e| map_copy_object_error(&self.source_key, pinned_to_head_object, e))?;
             let _ = self
                 .stats_sender
                 .send_blocking(SyncStatistics::SyncBytes(self.source_total_size));
@@ -2296,6 +2334,13 @@ impl UploadManager {
                 self.config.additional_checksum_algorithm.as_ref().cloned(),
             );
 
+            if self.config.enable_default_checksum
+                && !source_local_storage
+                && source_checksum_algorithm != Some(ChecksumAlgorithm::Crc64Nvme)
+            {
+                source_checksum = None;
+            }
+
             self.validate_checksum(
                 key,
                 source_checksum,
@@ -2309,10 +2354,48 @@ impl UploadManager {
                 self.source_total_size,
                 self.source_total_size, // Assuming the size is the same as source
             )
-            .await;
+            .await?;
         }
 
         Ok(put_object_output)
+    }
+
+    /// Returns whether the local source file is no longer the file that was read for the upload:
+    /// its last modified time or its size has changed, or it cannot be found anymore.
+    ///
+    /// A modification that keeps both the last modified time and the size is not detected.
+    async fn is_local_source_modified(
+        &self,
+        source_last_modified: Option<DateTime>,
+        source_content_length: u64,
+    ) -> bool {
+        let head_object_result = self
+            .source
+            .head_object(
+                &self.source_key,
+                None,
+                None,
+                None,
+                None,
+                SseCustomerKey { key: None },
+                None,
+            )
+            .await;
+
+        match head_object_result {
+            Ok(head_object_output) => {
+                head_object_output.last_modified().copied() != source_last_modified
+                    || head_object_output.content_length() != Some(source_content_length as i64)
+            }
+            Err(e) => {
+                debug!(
+                    key = &self.source_key,
+                    error = e.to_string(),
+                    "failed to get the state of the local source file. it is handled as modified."
+                );
+                true
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2329,13 +2412,24 @@ impl UploadManager {
         source_last_modified: Option<DateTime>,
         source_content_length: u64,
         target_content_length: u64,
-    ) {
+    ) -> Result<()> {
         // Without a target algorithm, the target storage calculates no additional checksum, so
         // there is no verification to skip.
         if self.config.additional_checksum_mode.is_some()
             && self.config.additional_checksum_algorithm.is_some()
             && source_checksum.is_none()
         {
+            // If default checksum is enabled, skip additional checksum verification
+            // when the source checksum is not available CRC64NVME checksum (pre-2025 or CRC32 objects).
+            // The same applies when the checksum mode was only enabled by default (an explicit
+            // target algorithm or an Express One Zone target): the user did not ask for
+            // verification, so a source object without a matching checksum is not worth a warning.
+            if self.config.enable_default_checksum
+                || self.config.additional_checksum_mode_by_default
+            {
+                return Ok(());
+            }
+
             self.send_stats(SyncWarning {
                 key: key.to_string(),
             })
@@ -2366,6 +2460,23 @@ impl UploadManager {
         if target_checksum.is_some() && source_checksum.is_some() {
             let target_checksum = target_checksum.unwrap();
             let source_checksum = source_checksum.unwrap();
+
+            // A full object checksum never matches a composite one. That happens when the source
+            // object was uploaded with a single PutObject and the target with a multipart upload.
+            // If the checksum mode was only enabled by default, the user did not ask for
+            // verification, so that is not worth a warning.
+            if self.config.additional_checksum_mode_by_default
+                && crate::types::is_full_object_checksum(&Some(source_checksum.clone()))
+                    != crate::types::is_full_object_checksum(&Some(target_checksum.clone()))
+            {
+                debug!(
+                    key = &key,
+                    target_checksum = target_checksum,
+                    source_checksum = source_checksum,
+                    "checksum types are different. skip additional checksum verification."
+                );
+                return Ok(());
+            }
 
             let additional_checksum_algorithm = self
                 .config
@@ -2403,6 +2514,43 @@ impl UploadManager {
                         "skip additional checksum verification."
                     );
                 } else {
+                    if self.config.additional_checksum_algorithm
+                        == Some(ChecksumAlgorithm::Crc64Nvme)
+                    {
+                        event_data.event_type = EventType::SYNC_CHECKSUM_MISMATCH;
+                        self.config.event_manager.trigger_event(event_data).await;
+
+                        // The checksum of a local file is calculated before its body is read
+                        // for the upload, so the file may have been modified in between. If
+                        // it was, the mismatch does not fail the whole sync. But the upload is
+                        // already committed: the object in the target storage does not match
+                        // the source, and it is newer than the source, so the next run does not
+                        // sync it by default. It is reported as a mismatch that needs a re-sync.
+                        if !source_remote_storage
+                            && self
+                                .is_local_source_modified(
+                                    source_last_modified,
+                                    source_content_length,
+                                )
+                                .await
+                        {
+                            warn!(
+                                key = &key,
+                                additional_checksum_algorithm = additional_checksum_algorithm,
+                                target_checksum = target_checksum,
+                                source_checksum = source_checksum,
+                                "full object checksum(CRC64NVME) mismatch. \
+                                 the source file was modified during the transfer. \
+                                 the object in the target storage does not match the source."
+                            );
+                            return Err(anyhow!(S3syncError::SourceObjectModifiedDuringUpload));
+                        }
+
+                        return Err(anyhow!(format!(
+                            "full object checksum(CRC64NVME) mismatch: key={key}, algorithm={additional_checksum_algorithm}, target checksum={target_checksum}, source checksum={source_checksum}. file in the target storage may be corrupted."
+                        )));
+                    }
+
                     self.send_stats(SyncWarning {
                         key: key.to_string(),
                     })
@@ -2448,6 +2596,7 @@ impl UploadManager {
                 );
             }
         }
+        Ok(())
     }
 
     fn generate_e_tag_hash(&self, parts_count: i64) -> String {
@@ -2481,6 +2630,27 @@ fn map_upload_part_copy_error(
     e: SdkError<UploadPartCopyError, HttpResponse>,
 ) -> anyhow::Error {
     if pinned_to_first_chunk && e.raw_response().map(|r| r.status().as_u16()) == Some(412) {
+        debug!(
+            source_key = source_key,
+            error = e.to_string(),
+            "the source object has been modified during the transfer (copy-source-if-match failed). \
+             if the source storage always rejects x-amz-copy-source-if-match, \
+             use --disable-multipart-source-if-match."
+        );
+        return anyhow!(S3syncError::SourceObjectModified);
+    }
+
+    anyhow!(e)
+}
+
+// A 412 to a CopyObject pinned to the ETag of HeadObject means that the source object was modified
+// after it was listed. Nothing was copied, so the object is skipped and synced on the next run.
+fn map_copy_object_error(
+    source_key: &str,
+    pinned_to_head_object: bool,
+    e: SdkError<CopyObjectError, HttpResponse>,
+) -> anyhow::Error {
+    if pinned_to_head_object && e.raw_response().map(|r| r.status().as_u16()) == Some(412) {
         debug!(
             source_key = source_key,
             error = e.to_string(),
@@ -3235,6 +3405,7 @@ mod tests {
             "source-key".to_string(),
             source_total_size,
             None,
+            None,
             if_match,
             None,
             None,
@@ -3245,8 +3416,16 @@ mod tests {
     // Validates an object whose source checksum cannot be compared with the target checksum and
     // returns whether a warning was reported.
     async fn validate_checksum_without_source_checksum_warns(extra_args: &[&str]) -> bool {
+        validate_checksum_without_source_checksum_warns_with(extra_args, |_| {}).await
+    }
+
+    async fn validate_checksum_without_source_checksum_warns_with(
+        extra_args: &[&str],
+        modify_config: impl FnOnce(&mut Config),
+    ) -> bool {
         let fake_s3 = FakeS3::start(|_| (500, "")).await;
-        let config = build_fake_s3_config(&fake_s3, extra_args);
+        let mut config = build_fake_s3_config(&fake_s3, extra_args);
+        modify_config(&mut config);
         let mut upload_manager = build_fake_s3_upload_manager(config, 1024, None).await;
 
         upload_manager
@@ -3263,7 +3442,8 @@ mod tests {
                 1024,
                 1024,
             )
-            .await;
+            .await
+            .unwrap();
 
         assert!(fake_s3.requests().is_empty());
         upload_manager.has_warning.load(Ordering::SeqCst)
@@ -3290,6 +3470,299 @@ mod tests {
                 "--additional-checksum-algorithm",
                 "SHA256",
             ])
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_checksum_with_mode_enabled_by_default_does_not_warn() {
+        init_dummy_tracing_subscriber();
+
+        // The fake endpoint turns the defaults off, so the state of an S3 to S3 sync with an
+        // explicit algorithm and the checksum mode enabled by default is set directly.
+        assert!(
+            !validate_checksum_without_source_checksum_warns_with(
+                &["--additional-checksum-algorithm", "SHA256"],
+                |config| {
+                    config.additional_checksum_mode =
+                        Some(aws_sdk_s3::types::ChecksumMode::Enabled);
+                    config.additional_checksum_mode_by_default = true;
+                    assert!(!config.enable_default_checksum);
+                },
+            )
+            .await
+        );
+    }
+
+    // Validates an object with the given source and target checksums and returns whether a
+    // warning was reported.
+    async fn validate_checksum_warns_with(
+        extra_args: &[&str],
+        modify_config: impl FnOnce(&mut Config),
+        source_checksum: &str,
+        target_checksum: &str,
+    ) -> bool {
+        let fake_s3 = FakeS3::start(|_| (500, "")).await;
+        let mut config = build_fake_s3_config(&fake_s3, extra_args);
+        modify_config(&mut config);
+        let mut upload_manager = build_fake_s3_upload_manager(config, 1024, None).await;
+
+        upload_manager
+            .validate_checksum(
+                "key",
+                Some(source_checksum.to_string()),
+                Some(target_checksum.to_string()),
+                &Some("\"0123456789abcdef0123456789abcdef\"".to_string()),
+                &Some("\"0123456789abcdef0123456789abcdef-3\"".to_string()),
+                true,
+                None,
+                None,
+                None,
+                1024,
+                1024,
+            )
+            .await
+            .unwrap();
+
+        assert!(fake_s3.requests().is_empty());
+        upload_manager.has_warning.load(Ordering::SeqCst)
+    }
+
+    const LOCAL_SOURCE_BODY: &[u8] = b"data";
+
+    // Validates a CRC64NVME checksum mismatch of an object from an S3 source and returns the error.
+    async fn validate_crc64nvme_checksum_mismatch_with_remote_source() -> anyhow::Error {
+        let fake_s3 = FakeS3::start(|_| (500, "")).await;
+        let config =
+            build_fake_s3_config(&fake_s3, &["--additional-checksum-algorithm", "CRC64NVME"]);
+        let mut upload_manager = build_fake_s3_upload_manager(config, 1024, None).await;
+
+        let error = upload_manager
+            .validate_checksum(
+                "key",
+                Some("ZfX5vT9m/o8=".to_string()),
+                Some("AAAAAAAAAAA=".to_string()),
+                &Some("\"0123456789abcdef0123456789abcdef\"".to_string()),
+                &Some("\"0123456789abcdef0123456789abcdef\"".to_string()),
+                true,
+                None,
+                None,
+                None,
+                1024,
+                1024,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(fake_s3.requests().is_empty());
+        error
+    }
+
+    // Validates a CRC64NVME checksum mismatch of a local file and returns the error.
+    //
+    // The file was read for the upload with the size and the last modified time that
+    // `source_state` returns for the file as it is now, and `modify_source` runs before the
+    // validation, like a modification during the transfer.
+    async fn validate_crc64nvme_checksum_mismatch_with_local_source(
+        source_state: impl FnOnce(&std::path::Path) -> (DateTime, u64),
+        modify_source: impl FnOnce(&std::path::Path),
+    ) -> anyhow::Error {
+        let fake_s3 = FakeS3::start(|_| (500, "")).await;
+        let config =
+            build_fake_s3_config(&fake_s3, &["--additional-checksum-algorithm", "CRC64NVME"]);
+
+        let source_dir = tempfile::tempdir().unwrap();
+        let source_path = source_dir.path().join("source-key");
+        std::fs::write(&source_path, LOCAL_SOURCE_BODY).unwrap();
+        let (source_last_modified, source_size) = source_state(&source_path);
+
+        let mut upload_manager =
+            build_fake_s3_upload_manager(config.clone(), source_size, None).await;
+        let (stats_sender, _) = async_channel::unbounded();
+        upload_manager.source = crate::storage::local::LocalStorageFactory::create(
+            config,
+            // A key is appended to the path of the storage as it is.
+            crate::types::StoragePath::Local(source_dir.path().join("")),
+            crate::types::token::create_pipeline_cancellation_token(),
+            stats_sender,
+            None,
+            None,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .await;
+
+        modify_source(&source_path);
+
+        let error = upload_manager
+            .validate_checksum(
+                "key",
+                Some("ZfX5vT9m/o8=".to_string()),
+                Some("AAAAAAAAAAA=".to_string()),
+                &None,
+                &Some("\"0123456789abcdef0123456789abcdef\"".to_string()),
+                false,
+                None,
+                None,
+                Some(source_last_modified),
+                source_size,
+                source_size,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(fake_s3.requests().is_empty());
+        error
+    }
+
+    fn current_local_source_state(path: &std::path::Path) -> (DateTime, u64) {
+        let metadata = std::fs::metadata(path).unwrap();
+        (DateTime::from(metadata.modified().unwrap()), metadata.len())
+    }
+
+    fn assert_crc64nvme_checksum_mismatch(error: &anyhow::Error) {
+        assert!(!crate::types::error::is_source_object_modified_error(error));
+        assert!(
+            error
+                .to_string()
+                .contains("full object checksum(CRC64NVME) mismatch"),
+            "{error:?}"
+        );
+    }
+
+    // The checksum of a local file is calculated before its body is read for the upload. If the
+    // file has another last modified time after a mismatch, it was modified in between. The upload
+    // is already committed, so it is not reported as skipped, but as a mismatch that needs a
+    // re-sync, and it does not fail the whole sync.
+    #[tokio::test]
+    async fn validate_checksum_crc64nvme_mismatch_with_modified_local_source_needs_resync() {
+        init_dummy_tracing_subscriber();
+
+        let error = validate_crc64nvme_checksum_mismatch_with_local_source(
+            current_local_source_state,
+            |path| {
+                let file = std::fs::File::options().write(true).open(path).unwrap();
+                file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+                    .unwrap();
+            },
+        )
+        .await;
+
+        assert_source_object_modified_during_upload(&error);
+    }
+
+    #[tokio::test]
+    async fn validate_checksum_crc64nvme_mismatch_with_resized_local_source_needs_resync() {
+        init_dummy_tracing_subscriber();
+
+        // The last modified time is restored, so only the size shows the modification.
+        let error = validate_crc64nvme_checksum_mismatch_with_local_source(
+            current_local_source_state,
+            |path| {
+                let modified = std::fs::metadata(path).unwrap().modified().unwrap();
+                std::fs::write(path, b"data5").unwrap();
+                let file = std::fs::File::options().write(true).open(path).unwrap();
+                file.set_modified(modified).unwrap();
+            },
+        )
+        .await;
+
+        assert_source_object_modified_during_upload(&error);
+    }
+
+    #[tokio::test]
+    async fn validate_checksum_crc64nvme_mismatch_with_removed_local_source_needs_resync() {
+        init_dummy_tracing_subscriber();
+
+        let error = validate_crc64nvme_checksum_mismatch_with_local_source(
+            current_local_source_state,
+            |path| std::fs::remove_file(path).unwrap(),
+        )
+        .await;
+
+        assert_source_object_modified_during_upload(&error);
+    }
+
+    // Nothing shows that the file was modified, so the mismatch fails the sync.
+    #[tokio::test]
+    async fn validate_checksum_crc64nvme_mismatch_with_unmodified_local_source_is_error() {
+        init_dummy_tracing_subscriber();
+
+        let error = validate_crc64nvme_checksum_mismatch_with_local_source(
+            current_local_source_state,
+            |_| {},
+        )
+        .await;
+
+        assert_crc64nvme_checksum_mismatch(&error);
+    }
+
+    #[tokio::test]
+    async fn validate_checksum_crc64nvme_mismatch_with_remote_source_is_error() {
+        init_dummy_tracing_subscriber();
+
+        let error = validate_crc64nvme_checksum_mismatch_with_remote_source().await;
+
+        assert_crc64nvme_checksum_mismatch(&error);
+    }
+
+    fn enable_checksum_mode_by_default(config: &mut Config) {
+        config.additional_checksum_mode = Some(aws_sdk_s3::types::ChecksumMode::Enabled);
+        config.additional_checksum_mode_by_default = true;
+    }
+
+    // A source object uploaded with a single PutObject has a full object checksum, and the
+    // target uploaded with a multipart upload has a composite one. They never match, so with
+    // the checksum mode enabled only by default, that is not reported as a mismatch.
+    #[tokio::test]
+    async fn validate_checksum_with_mode_enabled_by_default_skips_different_checksum_types() {
+        init_dummy_tracing_subscriber();
+
+        assert!(
+            !validate_checksum_warns_with(
+                &["--additional-checksum-algorithm", "CRC32"],
+                enable_checksum_mode_by_default,
+                "AAAAAA==",
+                "BBBBBB==-3",
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn validate_checksum_with_mode_enabled_by_default_warns_on_same_checksum_type() {
+        init_dummy_tracing_subscriber();
+
+        assert!(
+            validate_checksum_warns_with(
+                &["--additional-checksum-algorithm", "CRC32"],
+                enable_checksum_mode_by_default,
+                "AAAAAA==",
+                "BBBBBB==",
+            )
+            .await
+        );
+    }
+
+    // With --enable-additional-checksum, the user asked for verification, so checksums that
+    // cannot be compared are still reported.
+    #[tokio::test]
+    async fn validate_checksum_with_explicit_mode_warns_on_different_checksum_types() {
+        init_dummy_tracing_subscriber();
+
+        assert!(
+            validate_checksum_warns_with(
+                &[
+                    "--enable-additional-checksum",
+                    "--additional-checksum-algorithm",
+                    "CRC32",
+                ],
+                |_| {},
+                "AAAAAA==",
+                "BBBBBB==-3",
+            )
             .await
         );
     }
@@ -3362,6 +3835,151 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert!(requests[0].header("x-amz-copy-source").is_some());
         assert_eq!(requests[0].header("if-match"), None);
+    }
+
+    fn respond_to_copy_object_with_precondition_failed(
+        _request: &RecordedRequest,
+    ) -> (u16, &'static str) {
+        (
+            412,
+            "<Error><Code>PreconditionFailed</Code>\
+             <Message>At least one of the pre-conditions you specified did not hold</Message></Error>",
+        )
+    }
+
+    // Runs a single CopyObject and returns its result with the recorded requests.
+    async fn run_singlepart_server_side_copy(
+        respond: fn(&RecordedRequest) -> (u16, &'static str),
+        extra_args: &[&str],
+        if_match: Option<String>,
+        copy_source_if_match: Option<String>,
+    ) -> (Result<PutObjectOutput>, Vec<RecordedRequest>) {
+        let fake_s3 = FakeS3::start(respond).await;
+        let mut args = vec!["--server-side-copy"];
+        args.extend(extra_args);
+        let config = build_fake_s3_config(&fake_s3, &args);
+        let mut upload_manager = build_fake_s3_upload_manager(config, 4, if_match).await;
+        upload_manager.copy_source_if_match = copy_source_if_match;
+
+        let result = upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(b"data".to_vec()),
+            )
+            .await;
+
+        (result, fake_s3.requests())
+    }
+
+    // The source object may be overwritten between HeadObject and CopyObject, so the copy is
+    // pinned to the ETag of HeadObject.
+    #[tokio::test]
+    async fn singlepart_server_side_copy_pins_copy_to_head_object_e_tag() {
+        init_dummy_tracing_subscriber();
+
+        let (result, requests) =
+            run_singlepart_server_side_copy(respond_to_copy_object, &[], None, None).await;
+
+        result.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].header("x-amz-copy-source-if-match"),
+            Some(FAKE_S3_SOURCE_E_TAG)
+        );
+    }
+
+    #[tokio::test]
+    async fn singlepart_server_side_copy_prefers_copy_source_if_match() {
+        init_dummy_tracing_subscriber();
+
+        let (result, requests) = run_singlepart_server_side_copy(
+            respond_to_copy_object,
+            &[],
+            None,
+            Some(FAKE_S3_TARGET_E_TAG.to_string()),
+        )
+        .await;
+
+        result.unwrap();
+        assert_eq!(
+            requests[0].header("x-amz-copy-source-if-match"),
+            Some(FAKE_S3_TARGET_E_TAG)
+        );
+    }
+
+    #[tokio::test]
+    async fn singlepart_server_side_copy_with_disabled_source_if_match_is_not_pinned() {
+        init_dummy_tracing_subscriber();
+
+        let (result, requests) = run_singlepart_server_side_copy(
+            respond_to_copy_object,
+            &["--disable-multipart-source-if-match"],
+            None,
+            None,
+        )
+        .await;
+
+        result.unwrap();
+        assert_eq!(requests[0].header("x-amz-copy-source-if-match"), None);
+    }
+
+    #[tokio::test]
+    async fn singlepart_server_side_copy_precondition_failed_is_source_object_modified() {
+        // The log is enabled so that the hint of the debug log is evaluated.
+        let _guard = set_trace_subscriber();
+
+        let (result, requests) = run_singlepart_server_side_copy(
+            respond_to_copy_object_with_precondition_failed,
+            &[],
+            None,
+            None,
+        )
+        .await;
+
+        assert_eq!(requests.len(), 1);
+        assert_source_object_modified(&result.unwrap_err());
+    }
+
+    // A 412 to the listed ETag of --copy-source-if-match fails as before.
+    #[tokio::test]
+    async fn singlepart_server_side_copy_copy_source_if_match_failed_is_not_source_object_modified()
+    {
+        init_dummy_tracing_subscriber();
+
+        let (result, _) = run_singlepart_server_side_copy(
+            respond_to_copy_object_with_precondition_failed,
+            &[],
+            None,
+            Some(FAKE_S3_TARGET_E_TAG.to_string()),
+        )
+        .await;
+
+        let error = result.unwrap_err();
+        assert!(error.downcast_ref::<S3syncError>().is_none(), "{error:?}");
+    }
+
+    // With --if-match, a 412 may come from the target object, so it is not handled as a
+    // modification of the source object.
+    #[tokio::test]
+    async fn singlepart_server_side_copy_precondition_failed_with_if_match_is_not_source_object_modified()
+     {
+        init_dummy_tracing_subscriber();
+
+        let (result, requests) = run_singlepart_server_side_copy(
+            respond_to_copy_object_with_precondition_failed,
+            &["--if-match"],
+            Some(FAKE_S3_TARGET_E_TAG.to_string()),
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            requests[0].header("x-amz-copy-source-if-match"),
+            Some(FAKE_S3_SOURCE_E_TAG)
+        );
+        let error = result.unwrap_err();
+        assert!(error.downcast_ref::<S3syncError>().is_none(), "{error:?}");
     }
 
     // CreateMultipartUpload succeeds, and UploadPart and AbortMultipartUpload fail.
@@ -3533,6 +4151,15 @@ mod tests {
         );
     }
 
+    fn assert_source_object_modified_during_upload(error: &anyhow::Error) {
+        assert_eq!(
+            error.downcast_ref::<S3syncError>(),
+            Some(&S3syncError::SourceObjectModifiedDuringUpload),
+            "{error:?}"
+        );
+        assert!(!crate::types::error::is_source_object_modified_error(error));
+    }
+
     fn has_complete_multipart_upload(fake_s3: &FakeS3) -> bool {
         fake_s3
             .requests()
@@ -3561,6 +4188,52 @@ mod tests {
         assert_source_object_modified(&error);
         // Nothing has been uploaded.
         assert!(fake_s3.requests().is_empty());
+    }
+
+    // A ranged GetObject of the first chunk carries no checksum of the whole object, so the
+    // algorithm of the source checksum must not be read from its headers: the source checksum,
+    // which was read with HeadObject, would be dropped, and the verification silently skipped.
+    #[tokio::test]
+    async fn singlepart_upload_verifies_default_checksum_when_first_chunk_has_no_checksum() {
+        init_dummy_tracing_subscriber();
+
+        let fake_s3 = FakeS3::start_with(|_| {
+            FakeResponse::xml(200, "")
+                .with_header("ETag", FAKE_S3_TARGET_E_TAG)
+                .with_header("x-amz-checksum-crc64nvme", "AAAAAAAAAAA=")
+        })
+        .await;
+        // The fake endpoint turns the defaults off, so the state of a default sync is set directly.
+        let mut config = build_fake_s3_config(
+            &fake_s3,
+            &[
+                "--additional-checksum-algorithm",
+                "CRC64NVME",
+                "--disable-etag-verify",
+            ],
+        );
+        enable_checksum_mode_by_default(&mut config);
+        config.enable_default_checksum = true;
+
+        let mut upload_manager = build_fake_s3_upload_manager(config, 4, None).await;
+        upload_manager.source_additional_checksum = Some("ZfX5vT9m/o8=".to_string());
+        upload_manager.source_additional_checksum_algorithm = Some(ChecksumAlgorithm::Crc64Nvme);
+
+        let error = upload_manager
+            .upload(
+                "target-bucket",
+                "target-key",
+                build_source_get_object_output(b"data".to_vec()),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("full object checksum(CRC64NVME) mismatch"),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
@@ -4122,7 +4795,8 @@ mod tests {
 
     #[tokio::test]
     async fn multipart_server_side_copy_part_precondition_failed_is_source_object_modified() {
-        init_dummy_tracing_subscriber();
+        // The log is enabled so that the hint of the debug log is evaluated.
+        let _guard = set_trace_subscriber();
 
         for (result, part_copies) in run_multipart_server_side_copy(
             respond_to_upload_part_copy_with_precondition_failed,
@@ -4457,6 +5131,16 @@ mod tests {
         assert!(message.contains("source_total_size = 4"), "{message}");
         assert!(message.contains("first object part size = 3"), "{message}");
         assert!(fake_s3.requests().is_empty());
+    }
+
+    // Enables the log on the current thread, so that the fields of the log records are evaluated.
+    fn set_trace_subscriber() -> tracing::subscriber::DefaultGuard {
+        init_dummy_tracing_subscriber();
+        let scoped_subscriber = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::try_new("s3sync=trace").unwrap())
+            .with_writer(std::io::sink)
+            .finish();
+        tracing::subscriber::set_default(scoped_subscriber)
     }
 
     fn init_dummy_tracing_subscriber() {

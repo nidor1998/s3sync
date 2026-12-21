@@ -2016,6 +2016,100 @@ mod tests {
         assert_eq!(report.etag_unknown, 0);
     }
 
+    // Detects a size mismatch with the log enabled, with and without --report-sync-status, so
+    // that the fields of the warning and the sync report record are evaluated.
+    async fn assert_size_mismatch_is_different_with_tracing(
+        args: Vec<&str>,
+        source_size: i64,
+        source_e_tag: &str,
+        target_size: i64,
+        target_e_tag: &str,
+    ) {
+        init_dummy_tracing_subscriber();
+        let scoped_subscriber = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::try_new("s3sync=trace").unwrap())
+            .with_writer(std::io::sink)
+            .finish();
+        let _guard = tracing::subscriber::set_default(scoped_subscriber);
+
+        let (mut diff_detector, has_warning, stats_receiver) = create_diff_detector(args).await;
+        let events = record_events_and_report(&mut diff_detector);
+
+        let head_object_output = head_object::builders::HeadObjectOutputBuilder::default()
+            .set_content_length(Some(target_size))
+            .last_modified(DateTime::from_secs(1))
+            .e_tag(target_e_tag)
+            .version_id("target-version-id")
+            .build();
+        let source_object = S3syncObject::NotVersioning(
+            Object::builder()
+                .key("6byte.dat")
+                .size(source_size)
+                .last_modified(DateTime::from_secs(1))
+                .e_tag(source_e_tag)
+                .build(),
+        );
+
+        assert!(
+            diff_detector
+                .is_different(&source_object, &head_object_output)
+                .await
+                .unwrap()
+        );
+        assert!(has_warning.load(Ordering::SeqCst));
+        assert!(has_sync_warning(&stats_receiver));
+        assert_size_mismatch_reported(&diff_detector, &events);
+
+        // Without --report-sync-status, the object is still different, but nothing is reported.
+        diff_detector.config.report_sync_status = false;
+        assert!(
+            diff_detector
+                .is_different(&source_object, &head_object_output)
+                .await
+                .unwrap()
+        );
+        assert!(has_sync_warning(&stats_receiver));
+        assert_size_mismatch_reported(&diff_detector, &events);
+    }
+
+    #[tokio::test]
+    async fn check_both_s3_e_tags_same_but_size_different_with_tracing() {
+        let args = vec![
+            "s3sync",
+            "s3://dummy-source-bucket/dir1/",
+            "s3://dummy-target-bucket/dir1/",
+        ];
+        assert_size_mismatch_is_different_with_tracing(args, 5, "e_tag", 6, "e_tag").await;
+    }
+
+    #[tokio::test]
+    async fn check_target_s3_e_tags_same_different_size_with_tracing() {
+        let args = vec![
+            "s3sync",
+            "./test_data/source/dir1/",
+            "s3://dummy-target-bucket/dir1/",
+        ];
+        assert_size_mismatch_is_different_with_tracing(args, 6, "e_tag", 5, TEST_OBJECT_ETAG).await;
+    }
+
+    #[tokio::test]
+    async fn check_source_s3_e_tags_same_different_size_with_tracing() {
+        let args = vec![
+            "s3sync",
+            "--allow-both-local-storage",
+            "s3://dummy-source-bucket/dir1/",
+            "./test_data/target/dir1/",
+        ];
+        assert_size_mismatch_is_different_with_tracing(
+            args,
+            7,
+            TEST_OBJECT_ETAG,
+            5,
+            TEST_OBJECT_ETAG,
+        )
+        .await;
+    }
+
     // Far in the future, so the target is always newer than the local source file.
     const FUTURE_SECS: i64 = 32_503_680_000; // 3000-01-01
 

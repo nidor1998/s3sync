@@ -71,6 +71,7 @@ const DEFAULT_DISABLE_TAGGING: bool = false;
 const DEFAULT_SYNC_LATEST_TAGGING: bool = false;
 const DEFAULT_NO_GUESS_MIME_TYPE: bool = false;
 const DEFAULT_SERVER_SIDE_COPY: bool = false;
+const DEFAULT_DISABLE_DEFAULT_CHECKSUM: bool = false;
 const DEFAULT_DISABLE_MULTIPART_VERIFY: bool = false;
 const DEFAULT_DISABLE_ETAG_VERIFY: bool = false;
 const DEFAULT_DISABLE_ADDITIONAL_CHECKSUM_VERIFY: bool = false;
@@ -484,6 +485,10 @@ This option cannot be used with SHA1/SHA256/SHA512/MD5/XXHASH128/XXHASH3/XXHASH6
     #[arg(long, env, default_value_t = DEFAULT_ENABLE_ADDITIONAL_CHECKSUM, help_heading = "Verification")]
     enable_additional_checksum: bool,
 
+    /// Disable default additional checksum(CRC64NVME), this option automatically enabled when source-endpoint-url or target-endpoint-url is specified.
+    #[arg(long, env, default_value_t = DEFAULT_DISABLE_DEFAULT_CHECKSUM, help_heading = "Verification")]
+    disable_default_checksum: bool,
+
     /// Disable multipart upload verification with ETag/additional checksum.
     #[arg(long, env, default_value_t = DEFAULT_DISABLE_MULTIPART_VERIFY, help_heading = "Verification")]
     disable_multipart_verify: bool,
@@ -492,7 +497,7 @@ This option cannot be used with SHA1/SHA256/SHA512/MD5/XXHASH128/XXHASH3/XXHASH6
     #[arg(long, env, default_value_t = DEFAULT_DISABLE_ETAG_VERIFY, help_heading = "Verification")]
     disable_etag_verify: bool,
 
-    #[arg(long, env, requires = "additional_checksum_algorithm", default_value_t = DEFAULT_DISABLE_ADDITIONAL_CHECKSUM_VERIFY, help_heading = "Verification",
+    #[arg(long, env, default_value_t = DEFAULT_DISABLE_ADDITIONAL_CHECKSUM_VERIFY, help_heading = "Verification",
     long_help=r#"Disable additional checksum verification 
 But use additional checksum for upload (The hash value is stored in the target object)."#)]
     disable_additional_checksum_verify: bool,
@@ -906,6 +911,8 @@ This is for like an optimistic lock."#)]
 By default, the ranged GetObject requests for parts 2..N (and the UploadPartCopy requests with
 --server-side-copy) are sent with If-Match (x-amz-copy-source-if-match) of the first chunk's ETag, so
 an object overwritten during the transfer is not spliced from two objects.
+With --server-side-copy, the CopyObject request of an object below the multipart threshold is pinned
+to the ETag of its HeadObject in the same way, and this option disables that too.
 A 412 (Precondition Failed) to these requests is treated as a modification of the source object, and
 the object is skipped with a warning. Use this option for S3-compatible storages that do not support
 If-Match on ranged requests (for example, storages that return weak ETags); otherwise, every object
@@ -2032,25 +2039,65 @@ impl TryFrom<CLIArgs> for Config {
             value.full_object_checksum
         };
 
+        let mut enable_default_checksum = true;
+        let mut additional_checksum_mode_by_default = false;
+
         if let StoragePath::S3 { bucket, .. } = storage_path::parse_storage_path(&value.source) {
-            if is_express_onezone_storage(&bucket)
-                && !value.disable_express_one_zone_additional_checksum
-            {
-                checksum_mode = Some(ChecksumMode::Enabled);
+            if is_express_onezone_storage(&bucket) {
+                enable_default_checksum = false;
+                if !value.disable_express_one_zone_additional_checksum {
+                    checksum_mode = Some(ChecksumMode::Enabled);
+                }
+            } else {
+                if value.source_endpoint_url.is_some()
+                    || value.target_endpoint_url.is_some()
+                    || value.disable_default_checksum
+                {
+                    enable_default_checksum = false;
+                } else {
+                    if !value.disable_default_checksum {
+                        additional_checksum_mode_by_default = checksum_mode.is_none();
+                        checksum_mode = Some(ChecksumMode::Enabled);
+                    }
+                }
             }
         }
 
         let mut request_checksum_calculation = RequestChecksumCalculation::WhenRequired;
         if let StoragePath::S3 { bucket, .. } = storage_path::parse_storage_path(&value.target) {
-            if is_express_onezone_storage(&bucket)
-                && additional_checksum_algorithm.is_none()
-                && !value.disable_express_one_zone_additional_checksum
-            {
-                additional_checksum_algorithm = Some(ChecksumAlgorithm::Crc64Nvme);
-                full_object_checksum = true;
-                request_checksum_calculation = RequestChecksumCalculation::WhenSupported;
-            } else if additional_checksum_algorithm.is_some() {
-                request_checksum_calculation = RequestChecksumCalculation::WhenSupported;
+            if is_express_onezone_storage(&bucket) {
+                enable_default_checksum = false;
+                if additional_checksum_algorithm.is_none()
+                    && !value.disable_express_one_zone_additional_checksum
+                {
+                    additional_checksum_algorithm = Some(ChecksumAlgorithm::Crc64Nvme);
+                    full_object_checksum = true;
+                }
+                if additional_checksum_algorithm.is_some() {
+                    request_checksum_calculation = RequestChecksumCalculation::WhenSupported;
+                }
+            } else {
+                if additional_checksum_algorithm.is_some() {
+                    request_checksum_calculation = RequestChecksumCalculation::WhenSupported;
+                }
+
+                if value.source_endpoint_url.is_some()
+                    || value.target_endpoint_url.is_some()
+                    || value.disable_default_checksum
+                {
+                    enable_default_checksum = false;
+                } else {
+                    if additional_checksum_algorithm.is_none() {
+                        // An Express One Zone source turns the flag off above, but the default
+                        // algorithm still applies to this target, so the flag must say so.
+                        enable_default_checksum = true;
+                        additional_checksum_algorithm = Some(ChecksumAlgorithm::Crc64Nvme);
+                        full_object_checksum = true;
+                        request_checksum_calculation = RequestChecksumCalculation::WhenSupported;
+                    } else {
+                        enable_default_checksum = false;
+                    }
+                }
             }
         }
 
@@ -2357,6 +2404,8 @@ impl TryFrom<CLIArgs> for Config {
             enable_sync_object_annotations: value.enable_sync_object_annotations,
             sync_latest_object_annotations: value.sync_latest_object_annotations,
             disable_check_annotation_etag: value.disable_check_annotation_etag,
+            enable_default_checksum,
+            additional_checksum_mode_by_default,
         })
     }
 }

@@ -110,9 +110,69 @@ pub struct Config {
     pub enable_sync_object_annotations: bool,
     pub sync_latest_object_annotations: bool,
     pub disable_check_annotation_etag: bool,
+    pub enable_default_checksum: bool,
+    pub additional_checksum_mode_by_default: bool,
 }
 
 impl Config {
+    /// Turns the default CRC64NVME checksum off if the source or the target uses a custom
+    /// endpoint URL that is not visible in the arguments (`AWS_ENDPOINT_URL`,
+    /// `AWS_ENDPOINT_URL_S3` or `endpoint_url` in the profile), as S3-compatible storage may
+    /// not support it. Checksum options given explicitly are kept.
+    pub async fn disable_default_checksum_if_custom_endpoint(&mut self) {
+        if !self.enable_default_checksum && !self.additional_checksum_mode_by_default {
+            return;
+        }
+
+        // A local side also has a client config, which is never used. It must not be probed:
+        // it would resolve an endpoint (and a region) from the default credential chain that
+        // has nothing to do with the S3 side.
+        let mut has_custom_endpoint_url = false;
+        for (storage_path, client_config) in [
+            (&self.source, &self.source_client_config),
+            (&self.target, &self.target_client_config),
+        ] {
+            let (StoragePath::S3 { .. }, Some(client_config)) = (storage_path, client_config)
+            else {
+                continue;
+            };
+
+            if client_config.has_custom_endpoint_url().await {
+                has_custom_endpoint_url = true;
+                break;
+            }
+        }
+        if !has_custom_endpoint_url {
+            return;
+        }
+
+        tracing::debug!("custom endpoint url detected. default checksum is disabled.");
+
+        if self.additional_checksum_mode_by_default {
+            self.additional_checksum_mode = None;
+            self.additional_checksum_mode_by_default = false;
+        }
+
+        if self.enable_default_checksum {
+            // With the default checksum enabled, the algorithm of an S3 target is the default.
+            if matches!(self.target, StoragePath::S3 { .. }) {
+                self.additional_checksum_algorithm = None;
+                self.full_object_checksum = false;
+                for client_config in [
+                    &mut self.source_client_config,
+                    &mut self.target_client_config,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    client_config.request_checksum_calculation =
+                        RequestChecksumCalculation::WhenRequired;
+                }
+            }
+            self.enable_default_checksum = false;
+        }
+    }
+
     pub fn is_sha1_digest_listing_required(&self) -> bool {
         is_sha1_digest_listing_required(self.sync_with_delete)
     }
