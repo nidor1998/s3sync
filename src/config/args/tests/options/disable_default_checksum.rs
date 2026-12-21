@@ -336,6 +336,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn custom_endpoint_of_local_side_keeps_default_checksum() {
+        // The client config of a local source or target is never used, so an endpoint URL
+        // it resolves (e.g. from the default profile) must not turn the default checksum off.
+        init_dummy_tracing_subscriber();
+
+        let args = vec![
+            "s3sync",
+            "--target-access-key",
+            "target_access_key",
+            "--target-secret-access-key",
+            "target_secret_access_key",
+            "--target-region",
+            "us-east-1",
+            "./test_data/source/",
+            "s3://target-bucket/target_key",
+        ];
+
+        let mut config = build_config_from_args(args).unwrap();
+        assert!(config.enable_default_checksum);
+        let additional_checksum_algorithm = config.additional_checksum_algorithm.clone();
+
+        config.source_client_config.as_mut().unwrap().endpoint_url =
+            Some("https://my.endpoint.local".to_string());
+        config.disable_default_checksum_if_custom_endpoint().await;
+
+        assert!(config.enable_default_checksum);
+        assert_eq!(
+            config.additional_checksum_algorithm,
+            additional_checksum_algorithm
+        );
+
+        let args = vec![
+            "s3sync",
+            "--source-access-key",
+            "source_access_key",
+            "--source-secret-access-key",
+            "source_secret_access_key",
+            "--source-region",
+            "us-east-1",
+            "s3://source-bucket/source_key",
+            "./test_data/target/",
+        ];
+
+        let mut config = build_config_from_args(args).unwrap();
+        assert!(config.additional_checksum_mode_by_default);
+
+        config.target_client_config.as_mut().unwrap().endpoint_url =
+            Some("https://my.endpoint.local".to_string());
+        config.disable_default_checksum_if_custom_endpoint().await;
+
+        assert!(config.additional_checksum_mode_by_default);
+        assert!(config.additional_checksum_mode.is_some());
+    }
+
+    #[tokio::test]
     async fn custom_endpoint_disables_default_checksum_s3_to_s3() {
         init_dummy_tracing_subscriber();
 

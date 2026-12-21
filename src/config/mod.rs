@@ -124,11 +124,19 @@ impl Config {
             return;
         }
 
+        // A local side also has a client config, which is never used. It must not be probed:
+        // it would resolve an endpoint (and a region) from the default credential chain that
+        // has nothing to do with the S3 side.
         let mut has_custom_endpoint_url = false;
-        for client_config in [&self.source_client_config, &self.target_client_config]
-            .into_iter()
-            .flatten()
-        {
+        for (storage_path, client_config) in [
+            (&self.source, &self.source_client_config),
+            (&self.target, &self.target_client_config),
+        ] {
+            let (StoragePath::S3 { .. }, Some(client_config)) = (storage_path, client_config)
+            else {
+                continue;
+            };
+
             if client_config.has_custom_endpoint_url().await {
                 has_custom_endpoint_url = true;
                 break;
