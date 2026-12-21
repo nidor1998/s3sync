@@ -92,6 +92,10 @@ impl ClientConfig {
     }
 
     async fn load_sdk_config(&self) -> SdkConfig {
+        self.build_sdk_config_loader().load().await
+    }
+
+    fn build_sdk_config_loader(&self) -> ConfigLoader {
         let config_loader = if self.disable_stalled_stream_protection {
             aws_config::defaults(BehaviorVersion::latest())
                 .stalled_stream_protection(StalledStreamProtectionConfig::disabled())
@@ -119,7 +123,7 @@ impl ClientConfig {
             config_loader = config_loader.endpoint_url(endpoint_url);
         };
 
-        config_loader.load().await
+        config_loader
     }
 
     fn load_config_credential(&self, mut config_loader: ConfigLoader) -> ConfigLoader {
@@ -864,7 +868,13 @@ mod tests {
         client_config.credential =
             crate::types::S3Credentials::Profile("with_services".to_string());
 
-        let sdk_config = client_config.load_sdk_config().await;
+        // `AWS_ENDPOINT_URL`/`AWS_ENDPOINT_URL_S3` of the host take precedence over the
+        // profile, so they are kept out of this load.
+        let sdk_config = client_config
+            .build_sdk_config_loader()
+            .empty_test_environment()
+            .load()
+            .await;
 
         assert_eq!(
             resolve_endpoint_url(&sdk_config),
