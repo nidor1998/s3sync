@@ -19,7 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (e.g. `s3://arn:aws:s3express:ap-northeast-1:000000000000:accesspoint/my-access-point--apne1-az4--xa-s3`).
   Only the access point name of the ARN is used; the region is taken from the usual configuration.
 - Added `--disable-default-checksum`, which turns off the default additional checksum (CRC64NVME) described below.
-
 - Path-style addressing is now also enabled by `s3.addressing_style = path` in the AWS config file, as the AWS CLI
   does, so `--source-force-path-style` / `--target-force-path-style` is no longer needed with such a profile. The
   setting is read from the profile specified by `--source-profile` / `--target-profile`, otherwise from the profile
@@ -59,6 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multipart upload. If the source object has been overwritten in between, it is skipped with a warning (an error with
   `--warn-as-error`) and synced on the next run, instead of failing the sync with a CRC64NVME mismatch.
   `--disable-multipart-source-if-match` also disables this, and `--copy-source-if-match` still takes precedence.
+- The warning for an S3 source object that is skipped because it was modified after it was listed now mentions
+  `--disable-multipart-source-if-match`, because a storage that rejects `If-Match` causes the same skip on every run.
 - [Breaking change] The following options are no longer read from environment variables. Their variable names are
   too generic: a shell, a CI system or another tool may set them for an unrelated purpose, which could silently
   change what s3sync does (e.g. `DELETE=true` enabled `--delete`). Set these options on the command line instead.
@@ -69,6 +70,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - `--metadata` (`METADATA`), `--tagging` (`TAGGING`), `--acl` (`ACL`), `--sse` (`SSE`)
 
   All other options are still read from their environment variables.
+
+### Fixed
+
+- Fixed `--source-profile` / `--target-profile` being used only for the credentials and the region. The other
+  settings of the profile, such as `endpoint_url` in the `[services ...]` section the profile refers to, were read
+  from the default profile, so a profile for an S3-compatible storage did not work without
+  `--source-endpoint-url` / `--target-endpoint-url`. The other SDK settings of the specified profile (e.g.
+  `use_fips_endpoint`, `use_dualstack_endpoint`) now take effect as well.
 
 ## [1.65.0] - 2026-12-06
 
@@ -82,10 +91,6 @@ Bug fix release. Using Claude Fable 5.2, we identified a number of bugs in s3syn
 
 ### Fixed
 
-- Fixed `--source-profile` / `--target-profile` being used only for the credentials and the region. The other
-  settings of the profile, such as `endpoint_url` in the `[services ...]` section the profile refers to, were read
-  from the default profile, so a profile for an S3-compatible storage did not work without
-  `--source-endpoint-url` / `--target-endpoint-url`.
 - Fixed `--delete` deleting target objects that still existed in the S3 source after the source listing had failed.
   The deletion stage could start before the listing error was recorded, with an incomplete list of source keys. It
   is now never started after a failed source listing.
