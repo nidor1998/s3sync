@@ -73,7 +73,9 @@ impl ClientConfig {
             }
             _ => None,
         };
-        let profile_files = self.build_profile_files().unwrap_or_default();
+        // Read the same files as the SDK config, so that the addressing style does not come
+        // from a different file than the endpoint URL and the region.
+        let profile_files = self.sdk_config_profile_files().unwrap_or_default();
 
         // An unreadable or invalid config file is reported by the SDK when it matters.
         let Ok(profile_set) =
@@ -107,10 +109,10 @@ impl ClientConfig {
         // `[services ...]` section the profile refers to, are read from the default profile.
         if let crate::types::S3Credentials::Profile(profile_name) = &self.credential {
             config_loader = config_loader.profile_name(profile_name);
+        }
 
-            if let Some(profile_files) = self.build_profile_files() {
-                config_loader = config_loader.profile_files(profile_files);
-            }
+        if let Some(profile_files) = self.sdk_config_profile_files() {
+            config_loader = config_loader.profile_files(profile_files);
         }
 
         if let Some(endpoint_url) = &self.endpoint_url {
@@ -173,6 +175,18 @@ impl ClientConfig {
         };
 
         Box::new(provider_region)
+    }
+
+    // Returns the profile files the SDK config is loaded from, or None for the SDK defaults.
+    //
+    // The custom file locations apply only with a profile credential. With the other
+    // credentials the SDK reads its default locations, as it did before the profile was
+    // applied to the whole SDK config.
+    fn sdk_config_profile_files(&self) -> Option<EnvConfigFiles> {
+        match &self.credential {
+            crate::types::S3Credentials::Profile(_) => self.build_profile_files(),
+            _ => None,
+        }
     }
 
     // Build a single EnvConfigFiles covering BOTH the config and credentials
@@ -999,6 +1013,34 @@ mod tests {
         });
 
         assert!(client_config.build_profile_files().is_some());
+    }
+
+    #[test]
+    fn sdk_config_profile_files_only_with_profile_credential() {
+        // The custom file locations are used by the SDK config only with a profile credential,
+        // so the addressing style must not be read from them with the other credentials.
+        init_dummy_tracing_subscriber();
+
+        let mut client_config = create_client_config_with_location(ClientConfigLocation {
+            aws_config_file: Some("./test_data/test_config/config".into()),
+            aws_shared_credentials_file: Some("./test_data/test_config/credentials".into()),
+        });
+        assert!(client_config.sdk_config_profile_files().is_some());
+
+        client_config.credential = crate::types::S3Credentials::FromEnvironment;
+        assert!(client_config.sdk_config_profile_files().is_none());
+
+        client_config.credential = crate::types::S3Credentials::NoSignRequest;
+        assert!(client_config.sdk_config_profile_files().is_none());
+
+        client_config.credential = crate::types::S3Credentials::Credentials {
+            access_keys: crate::types::AccessKeys {
+                access_key: "access_key".to_string(),
+                secret_access_key: "secret_access_key".to_string(),
+                session_token: None,
+            },
+        };
+        assert!(client_config.sdk_config_profile_files().is_none());
     }
 
     #[test]
