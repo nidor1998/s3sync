@@ -5,7 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.66.0] - 2026-12-21
+
+An additional checksum (CRC64NVME) is now used by default with Amazon S3, and access points for directory buckets are
+supported. This release contains a breaking change: some options are no longer read from environment variables.
+
+### Security
+
+- Updated `serde_json` to `v1.0.157` to address
+  [RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649), in which deserializing a `RawValue` from a
+  `serde_json::Map` skipped JSON validation, so that the `RawValue` could hold content that was not a single valid
+  JSON value. s3sync does not use `RawValue`.
 
 ### Added
 
@@ -24,6 +34,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   setting is read from the profile specified by `--source-profile` / `--target-profile`, otherwise from the profile
   the AWS SDK uses (`AWS_PROFILE` or `default`). It is ignored with `--source-accelerate` / `--target-accelerate`
   and for a bucket given as an ARN, where path-style addressing cannot be used.
+
+### Fixed
+
+- Fixed `--source-profile` / `--target-profile` being used only for the credentials and the region. The other
+  settings of the profile, such as `endpoint_url` in the `[services ...]` section the profile refers to, were read
+  from the default profile, so a profile for an S3-compatible storage did not work without
+  `--source-endpoint-url` / `--target-endpoint-url`. The other SDK settings of the specified profile (e.g.
+  `use_fips_endpoint`, `use_dualstack_endpoint`) now take effect as well.
+- Fixed a false additional checksum mismatch when an S3 source object was overwritten during a multipart transfer,
+  after its first chunk was downloaded and before its checksum was read with `HeadObject`. Such an object is now
+  skipped with a warning (an error with `--warn-as-error`) and synced on the next run.
+- Fixed the sync failing when a local source file shrank while its additional checksum was calculated. Such a file is
+  now skipped with a warning (an error with `--warn-as-error`) and synced on the next run.
 
 ### Changed
 
@@ -44,6 +67,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       when a custom endpoint is used for the source or the target (`--source-endpoint-url`/`--target-endpoint-url`,
       `AWS_ENDPOINT_URL`/`AWS_ENDPOINT_URL_S3`, or `endpoint_url` in the profile), because S3-compatible storage may
       not support CRC64NVME. Checksum options given explicitly are kept.
+    - With `--additional-checksum-algorithm` and an S3 source (without a custom endpoint or
+      `--disable-default-checksum`), the full object checksum of the source object is now verified if it has the
+      specified algorithm, without `--enable-additional-checksum`. Otherwise it is skipped without a warning.
     - S3 Express One Zone keeps its own default (`--disable-express-one-zone-additional-checksum`).
 - A full object checksum (CRC64NVME) mismatch now fails the sync with an error. Previously, it was reported as a
   warning. This also applies when `--additional-checksum-algorithm CRC64NVME` is specified explicitly. A local source
@@ -71,14 +97,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     - `--metadata` (`METADATA`), `--tagging` (`TAGGING`), `--acl` (`ACL`), `--sse` (`SSE`)
 
   All other options are still read from their environment variables.
-
-### Fixed
-
-- Fixed `--source-profile` / `--target-profile` being used only for the credentials and the region. The other
-  settings of the profile, such as `endpoint_url` in the `[services ...]` section the profile refers to, were read
-  from the default profile, so a profile for an S3-compatible storage did not work without
-  `--source-endpoint-url` / `--target-endpoint-url`. The other SDK settings of the specified profile (e.g.
-  `use_fips_endpoint`, `use_dualstack_endpoint`) now take effect as well.
+- Moved the minimum publish age for dependency resolution from `.cargo/config.toml` back to
+  `.cargo/min-publish-age.toml`.
+- aws-sdk-s3 `v1.163.0 -> v1.166.0`
+- Updated other dependencies
 
 ## [1.65.0] - 2026-12-06
 
