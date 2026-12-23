@@ -249,8 +249,8 @@ correctly.
       `AWS_SHARED_CREDENTIALS_FILE` are read by the AWS SDK.  
       The other options must be specified on the command line, so that a variable set for another purpose cannot change
       what s3sync does.  
-      If a variable that was supported up to v1.66.0 but no longer is (e.g. `MAX_DELETE`, `FILTER_EXCLUDE_REGEX`) is
-      set, s3sync exits with an error, so that it is not silently ignored.
+      If a variable that was supported in v1.66.0 or earlier but no longer is (e.g. `DELETE`, `MAX_DELETE`,
+      `FILTER_EXCLUDE_REGEX`) is set, s3sync exits with an error, so that it is not silently ignored.
 
 - Multiple platforms support  
   On Linux(x86_64, aarch64), macOS(aarch64, x86_64) and Windows(x86_64, aarch64) are fully tested and supported.  

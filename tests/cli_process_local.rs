@@ -170,6 +170,36 @@ fn removed_env_vars_exit_with_error() {
 }
 
 #[test]
+fn removed_env_vars_with_generic_names_exit_with_error() {
+    for (name, option) in [
+        ("DRY_RUN", "--dry-run"),
+        ("DELETE", "--delete"),
+        ("IF_MATCH", "--if-match"),
+        ("IF_NONE_MATCH", "--if-none-match"),
+        ("CONTENT_TYPE", "--content-type"),
+        ("CONTENT_ENCODING", "--content-encoding"),
+        ("CONTENT_LANGUAGE", "--content-language"),
+        ("CONTENT_DISPOSITION", "--content-disposition"),
+        ("CACHE_CONTROL", "--cache-control"),
+        ("EXPIRES", "--expires"),
+        ("METADATA", "--metadata"),
+        ("TAGGING", "--tagging"),
+        ("ACL", "--acl"),
+        ("SSE", "--sse"),
+    ] {
+        let (output, transferred) = sync_with_env(&[(name, "true")]);
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{name}: {stderr}");
+        assert!(!transferred, "{name}");
+        assert!(
+            stderr.contains(&format!("  {name} ({option})\n")),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
 fn removed_env_var_with_empty_value_exits_with_error() {
     let (output, transferred) = sync_with_env(&[("FILTER_INCLUDE_REGEX", "")]);
 

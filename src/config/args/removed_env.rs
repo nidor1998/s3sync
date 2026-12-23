@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 
-/// Environment variables that were read into the options of the same name up to v1.66.0.
+/// Environment variables that were read into the options of the same name in v1.66.0 or
+/// earlier.
 ///
 /// Ignoring them could silently make s3sync transfer or delete more objects than before (e.g.
 /// without `MAX_DELETE` or `FILTER_EXCLUDE_REGEX`), so they are rejected instead.
@@ -8,6 +9,22 @@ use std::ffi::OsString;
 /// `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` are not included, because the AWS SDK still
 /// reads them.
 pub(super) const REMOVED_ENV_VARS: &[&str] = &[
+    // Not read since v1.66.0.
+    "DRY_RUN",
+    "DELETE",
+    "IF_MATCH",
+    "IF_NONE_MATCH",
+    "CONTENT_TYPE",
+    "CONTENT_ENCODING",
+    "CONTENT_LANGUAGE",
+    "CONTENT_DISPOSITION",
+    "CACHE_CONTROL",
+    "EXPIRES",
+    "METADATA",
+    "TAGGING",
+    "ACL",
+    "SSE",
+    // Read up to v1.66.0.
     "SHOW_NO_PROGRESS",
     "SERVER_SIDE_COPY",
     "FILTER_MTIME_BEFORE",
