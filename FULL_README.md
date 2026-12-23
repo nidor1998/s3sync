@@ -1438,9 +1438,9 @@ Options:
 
 General:
       --dry-run           A simulation mode. No actions will be performed
-      --show-no-progress  Don't show the progress bar [env: SHOW_NO_PROGRESS=]
+      --show-no-progress  Don't show the progress bar
       --server-side-copy  Use server-side copy. This option is only available both source and target are S3 storage.
-                          It cannot work with between different object storages or regions. [env: SERVER_SIDE_COPY=]
+                          It cannot work with between different object storages or regions.
 
 AWS Configuration:
       --aws-config-file <FILE>
@@ -1497,98 +1497,98 @@ Target Options:
 Filtering:
       --filter-mtime-before <FILTER_MTIME_BEFORE>
           Sync only objects older than given time (RFC3339 datetime).
-          Example: 2023-02-19T12:00:00Z [env: FILTER_MTIME_BEFORE=]
+          Example: 2023-02-19T12:00:00Z
       --filter-mtime-after <FILTER_MTIME_AFTER>
           Sync only objects newer than OR EQUAL TO given time (RFC3339 datetime).
-          Example: 2023-02-19T12:00:00Z [env: FILTER_MTIME_AFTER=]
+          Example: 2023-02-19T12:00:00Z
       --filter-smaller-size <FILTER_SMALLER_SIZE>
           Sync only objects smaller than given size.
           Allow suffixes: KB, KiB, MB, MiB, GB, GiB, TB, TiB
-          A suffix ending in a lowercase b means bits, not bytes (e.g. 8Mb = 1MB). [env: FILTER_SMALLER_SIZE=]
+          A suffix ending in a lowercase b means bits, not bytes (e.g. 8Mb = 1MB).
       --filter-larger-size <FILTER_LARGER_SIZE>
           Sync only objects larger than OR EQUAL TO given size.
           Allow suffixes: KB, KiB, MB, MiB, GB, GiB, TB, TiB
-          A suffix ending in a lowercase b means bits, not bytes (e.g. 8Mb = 1MB). [env: FILTER_LARGER_SIZE=]
+          A suffix ending in a lowercase b means bits, not bytes (e.g. 8Mb = 1MB).
       --filter-include-regex <FILTER_INCLUDE_REGEX>
-          Sync only objects that match a given regular expression [env: FILTER_INCLUDE_REGEX=]
+          Sync only objects that match a given regular expression
       --filter-exclude-regex <FILTER_EXCLUDE_REGEX>
-          Do not sync objects that match a given regular expression [env: FILTER_EXCLUDE_REGEX=]
+          Do not sync objects that match a given regular expression
       --filter-include-content-type-regex <FILTER_INCLUDE_CONTENT_TYPE_REGEX>
           Sync only objects that have Content-Type matching a given regular expression.
           If the source is local storage, Content-Type is guessed by the file extension,
           Unless --no-guess-mime-type is specified.
           It may take an extra API call to get Content-Type of the object.
-           [env: FILTER_INCLUDE_CONTENT_TYPE_REGEX=]
+
       --filter-exclude-content-type-regex <FILTER_EXCLUDE_CONTENT_TYPE_REGEX>
           Do not sync objects that have Content-Type matching a given regular expression.
           If the source is local storage, Content-Type is guessed by the file extension,
           Unless --no-guess-mime-type is specified.
           It may take an extra API call to get Content-Type of the object.
-           [env: FILTER_EXCLUDE_CONTENT_TYPE_REGEX=]
+
       --filter-include-metadata-regex <FILTER_INCLUDE_METADATA_REGEX>
           Sync only objects that have metadata matching a given regular expression.
           Keys(lowercase) must be sorted in alphabetical order, and comma separated.
           This filter is applied after all other filters(except tag filters).
           It may take an extra API call to get metadata of the object.
 
-          Example: "key1=(value1|value2),key2=value2" [env: FILTER_INCLUDE_METADATA_REGEX=]
+          Example: "key1=(value1|value2),key2=value2"
       --filter-exclude-metadata-regex <FILTER_EXCLUDE_METADATA_REGEX>
           Do not sync objects that have metadata matching a given regular expression.
           Keys(lowercase) must be sorted in alphabetical order, and comma separated.
           This filter is applied after all other filters(except tag filters).
           It may take an extra API call to get metadata of the object.
 
-          Example: "key1=(value1|value2),key2=value2" [env: FILTER_EXCLUDE_METADATA_REGEX=]
+          Example: "key1=(value1|value2),key2=value2"
       --filter-include-tag-regex <FILTER_INCLUDE_TAG_REGEX>
           Sync only objects that have tag matching a given regular expression.
           Keys must be sorted in alphabetical order, and '&' separated.
           This filter is applied after all other filters.
           It takes an extra API call to get tags of the object.
 
-          Example: "key1=(value1|value2)&key2=value2" [env: FILTER_INCLUDE_TAG_REGEX=]
+          Example: "key1=(value1|value2)&key2=value2"
       --filter-exclude-tag-regex <FILTER_EXCLUDE_TAG_REGEX>
           Do not sync objects that have tag matching a given regular expression.
           Keys must be sorted in alphabetical order, and '&' separated.
           This filter is applied after all other filters.
           It takes an extra API call to get tags of the object.
 
-          Example: "key1=(value1|value2)&key2=value2" [env: FILTER_EXCLUDE_TAG_REGEX=]
+          Example: "key1=(value1|value2)&key2=value2"
 
 Update Checking:
       --remove-modified-filter
-          Do not update checking(ListObjectsV2) for modification in the target storage [env: REMOVE_MODIFIED_FILTER=]
+          Do not update checking(ListObjectsV2) for modification in the target storage
       --check-size
-          Use object size for update checking [env: CHECK_SIZE=]
+          Use object size for update checking
       --check-etag
-          Use ETag for update checking [env: CHECK_ETAG=]
+          Use ETag for update checking
       --check-mtime-and-etag
           Use the modification time and ETag for update checking.
           If the source modification date is newer, check the ETag.
-           [env: CHECK_MTIME_AND_ETAG=]
+
       --check-additional-checksum <CHECK_ADDITIONAL_CHECKSUM>
-          Use additional checksum for update checking [env: CHECK_ADDITIONAL_CHECKSUM=]
+          Use additional checksum for update checking
       --check-mtime-and-additional-checksum <CHECK_MTIME_AND_ADDITIONAL_CHECKSUM>
           Use the modification time and additional checksum for update checking.
           If the source modification date is newer, check the additional checksum.
-           [env: CHECK_MTIME_AND_ADDITIONAL_CHECKSUM=]
+
 
 Verification:
       --additional-checksum-algorithm <ADDITIONAL_CHECKSUM_ALGORITHM>
-          Additional checksum algorithm for upload [env: ADDITIONAL_CHECKSUM_ALGORITHM=]
+          Additional checksum algorithm for upload
       --full-object-checksum
           Use full object checksum for verification. CRC64NVME automatically use full object checksum.
-          This option cannot be used with SHA1/SHA256/SHA512/MD5/XXHASH128/XXHASH3/XXHASH64 additional checksum. [env: FULL_OBJECT_CHECKSUM=]
+          This option cannot be used with SHA1/SHA256/SHA512/MD5/XXHASH128/XXHASH3/XXHASH64 additional checksum.
       --enable-additional-checksum
-          Enable additional checksum for download [env: ENABLE_ADDITIONAL_CHECKSUM=]
+          Enable additional checksum for download
       --disable-default-checksum
-          Disable default additional checksum(CRC64NVME), this option automatically enabled when source-endpoint-url or target-endpoint-url is specified. [env: DISABLE_DEFAULT_CHECKSUM=]
+          Disable default additional checksum(CRC64NVME), this option automatically enabled when source-endpoint-url or target-endpoint-url is specified
       --disable-multipart-verify
-          Disable multipart upload verification with ETag/additional checksum [env: DISABLE_MULTIPART_VERIFY=]
+          Disable multipart upload verification with ETag/additional checksum
       --disable-etag-verify
-          Disable ETag verification [env: DISABLE_ETAG_VERIFY=]
+          Disable ETag verification
       --disable-additional-checksum-verify
           Disable additional checksum verification
-          But use additional checksum for upload (The hash value is stored in the target object). [env: DISABLE_ADDITIONAL_CHECKSUM_VERIFY=]
+          But use additional checksum for upload (The hash value is stored in the target object).
 
 Performance:
       --worker-size <WORKER_SIZE>
@@ -1615,15 +1615,15 @@ Multipart Settings:
           Object size threshold that s3sync uses for multipart upload
           Allow suffixes: MB, MiB, GB, GiB.
           A suffix ending in a lowercase b means bits, not bytes (e.g. 64Mib = 8MiB).
-          The larger the size, the larger the memory usage. [env: MULTIPART_THRESHOLD=] [default: 8MiB]
+          The larger the size, the larger the memory usage. [default: 8MiB]
       --multipart-chunksize <MULTIPART_CHUNKSIZE>
           Chunk size that s3sync uses for multipart upload of individual files
           Allow suffixes: MB, MiB, GB, GiB.
           A suffix ending in a lowercase b means bits, not bytes (e.g. 64Mib = 8MiB).
-          The larger the size, the larger the memory usage. [env: MULTIPART_CHUNKSIZE=] [default: 8MiB]
+          The larger the size, the larger the memory usage. [default: 8MiB]
       --auto-chunksize
           Automatically adjusts a chunk size to match the source or target.
-          It takes extra HEAD requests(1 API call per part). [env: AUTO_CHUNKSIZE=]
+          It takes extra HEAD requests(1 API call per part).
 
 Metadata/Headers:
       --cache-control <CACHE_CONTROL>
@@ -1643,40 +1643,40 @@ Metadata/Headers:
           Metadata to set on the target object
           Example: key1=value1,key2=value2
       --website-redirect <WEBSITE_REDIRECT>
-          x-amz-website-redirect-location header to set on the target object [env: WEBSITE_REDIRECT=]
+          x-amz-website-redirect-location header to set on the target object
       --no-sync-system-metadata
           Do not sync system metadata
           System metadata: content-disposition, content-encoding, content-language, content-type,
-                           cache-control, expires, website-redirect [env: NO_SYNC_SYSTEM_METADATA=]
+                           cache-control, expires, website-redirect
       --no-sync-user-defined-metadata
-          Do not sync user-defined metadata [env: NO_SYNC_USER_DEFINED_METADATA=]
+          Do not sync user-defined metadata
 
 Tagging:
       --tagging <TAGGING>    Tagging to set on the target object.
                              Key/value must be encoded as UTF-8 then URLEncoded URL query parameters without tag name duplicates.
 
                              Example: key1=value1&key2=value2
-      --disable-tagging      Do not copy tagging [env: DISABLE_TAGGING=]
+      --disable-tagging      Do not copy tagging
       --sync-latest-tagging  Copy the latest tagging from the source if necessary.
                              If this option is enabled, the --remove-modified-filter and
-                             --head-each-target options are automatically enabled. [env: SYNC_LATEST_TAGGING=]
+                             --head-each-target options are automatically enabled.
 
 Object Annotation:
       --enable-sync-object-annotations  Copy object annotations from the source if necessary.
-                                        If this option is enabled, extra API calls are required. [env: ENABLE_SYNC_OBJECT_ANNOTATIONS=]
-      --disable-check-annotation-etag   Don't use ETag for update annotation checking [env: DISABLE_CHECK_ANNOTATION_ETAG=]
+                                        If this option is enabled, extra API calls are required.
+      --disable-check-annotation-etag   Don't use ETag for update annotation checking
       --sync-latest-object-annotations  Copy the latest object annotation from the source if necessary.
                                         If this option is enabled, the --remove-modified-filter and
-                                        --head-each-target options are automatically enabled. And extra API calls are required. [env: SYNC_LATEST_OBJECT_ANNOTATIONS=]
+                                        --head-each-target options are automatically enabled. And extra API calls are required.
 
 Versioning:
       --enable-versioning              Sync all version objects in the source storage to the target versioning storage.
-                                         [env: ENABLE_VERSIONING=]
+
       --point-in-time <POINT_IN_TIME>  Sync only objects at a specific point in time (RFC3339 datetime).
                                        The source storage must be a versioning enabled S3 bucket.
                                        By default, the target storage's objects will always be overwritten with the source's objects.
 
-                                       Example: 2025-07-16T12:00:00Z [env: POINT_IN_TIME=]
+                                       Example: 2025-07-16T12:00:00Z
 
 Encryption:
       --sse <SSE>
@@ -1699,88 +1699,88 @@ Encryption:
 Reporting:
       --report-sync-status              Report sync status to the target storage.
                                         Default verification is for ETag. For additional checksum, use --check-additional-checksum.
-                                        For more precise control, use with --auto-chunksize. [env: REPORT_SYNC_STATUS=]
+                                        For more precise control, use with --auto-chunksize.
       --report-metadata-sync-status     Report metadata sync status to the target storage.
                                         It must be used with --report-sync-status.
                                         Note: s3sync generated user-defined metadata(s3sync_origin_version_id/s3sync_origin_last_modified) were ignored.
-                                              Because they are usually different from the source storage. [env: REPORT_METADATA_SYNC_STATUS=]
+                                              Because they are usually different from the source storage.
       --report-tagging-sync-status      Report tagging sync status to the target storage.
-                                        It must be used with --report-sync-status. [env: REPORT_TAGGING_SYNC_STATUS=]
+                                        It must be used with --report-sync-status.
       --report-annotations-sync-status  Report annotations sync status to the target storage.
-                                        It must be used with --report-sync-status. [env: REPORT_ANNOTATIONS_SYNC_STATUS=]
+                                        It must be used with --report-sync-status.
 
 Tracing/Logging:
-      --json-tracing           Show trace as json format [env: JSON_TRACING=]
-      --aws-sdk-tracing        Enable aws sdk tracing [env: AWS_SDK_TRACING=]
-      --span-events-tracing    Show span event tracing [env: SPAN_EVENTS_TRACING=]
-      --disable-color-tracing  Disable ANSI terminal colors [env: DISABLE_COLOR_TRACING=]
-      --tracing-stderr         Output all tracing to stderr. By default, tracing messages are written to stdout. [env: TRACING_STDERR=]
+      --json-tracing           Show trace as json format
+      --aws-sdk-tracing        Enable aws sdk tracing
+      --span-events-tracing    Show span event tracing
+      --disable-color-tracing  Disable ANSI terminal colors
+      --tracing-stderr         Output all tracing to stderr. By default, tracing messages are written to stdout.
 
 Retry Options:
       --aws-max-attempts <max_attempts>
-          Maximum retry attempts that s3sync retry handler use [env: AWS_MAX_ATTEMPTS=] [default: 10]
+          Maximum retry attempts that s3sync retry handler use [default: 10]
       --initial-backoff-milliseconds <initial_backoff>
           A multiplier value used when calculating backoff times as part of an exponential backoff with jitter strategy.
-           [env: INITIAL_BACKOFF_MILLISECONDS=] [default: 100]
+           [default: 100]
       --force-retry-count <FORCE_RETRY_COUNT>
-          Maximum force retry attempts that s3sync retry handler use [env: FORCE_RETRY_COUNT=] [default: 5]
+          Maximum force retry attempts that s3sync retry handler use [default: 5]
       --force-retry-interval-milliseconds <force_retry_interval>
           Sleep interval (milliseconds) between s3sync force retries on error.
-           [env: FORCE_RETRY_INTERVAL_MILLISECONDS=] [default: 1000]
+           [default: 1000]
 
 Timeout Options:
       --operation-timeout-milliseconds <operation_timeout>
           Operation timeout (milliseconds). For details, see the AWS SDK for Rust TimeoutConfig documentation.
-          The default has no timeout. [env: OPERATION_TIMEOUT_MILLISECONDS=]
+          The default has no timeout.
       --operation-attempt-timeout-milliseconds <operation_attempt_timeout>
           Operation attempt timeout (milliseconds). For details, see the AWS SDK for Rust TimeoutConfig documentation.
-          The default has no timeout. [env: OPERATION_ATTEMPT_TIMEOUT_MILLISECONDS=]
+          The default has no timeout.
       --connect-timeout-milliseconds <connect_timeout>
           Connect timeout (milliseconds).The default has AWS SDK default timeout (Currently 3100 milliseconds).
-           [env: CONNECT_TIMEOUT_MILLISECONDS=]
+
       --read-timeout-milliseconds <read_timeout>
-          Read timeout (milliseconds). The default has no timeout. [env: READ_TIMEOUT_MILLISECONDS=]
+          Read timeout (milliseconds). The default has no timeout.
 
 Advanced:
       --warn-as-error
-          Treat warnings as errors(except for the case of ETag/checksum mismatch, etc.) [env: WARN_AS_ERROR=]
+          Treat warnings as errors(except for the case of ETag/checksum mismatch, etc.)
       --ignore-symlinks
-          Ignore symbolic links [env: IGNORE_SYMLINKS=]
+          Ignore symbolic links
       --head-each-target
           HeadObject is used to check whether an object has been modified in the target storage.
-          It reduces the possibility of race condition issue [env: HEAD_EACH_TARGET=]
+          It reduces the possibility of race condition issue
       --acl <ACL>
           ACL for the objects
           Valid choices: private | public-read | public-read-write | authenticated-read | aws-exec-read |
                          bucket-owner-read | bucket-owner-full-control
       --no-guess-mime-type
-          Do not try to guess the mime type of local file [env: NO_GUESS_MIME_TYPE=]
+          Do not try to guess the mime type of local file
       --max-keys <MAX_KEYS>
-          Maximum number of objects returned in a single list object request [env: MAX_KEYS=] [default: 1000]
+          Maximum number of objects returned in a single list object request [default: 1000]
       --put-last-modified-metadata
-          Put last modified of the source to metadata [env: PUT_LAST_MODIFIED_METADATA=]
+          Put last modified of the source to metadata
       --auto-complete-shell <SHELL>
           Generate a auto completions script.
-          Valid choices: bash, fish, zsh, powershell, elvish. [env: AUTO_COMPLETE_SHELL=]
+          Valid choices: bash, fish, zsh, powershell, elvish.
       --disable-stalled-stream-protection
-          Disable stalled stream protection [env: DISABLE_STALLED_STREAM_PROTECTION=]
+          Disable stalled stream protection
       --disable-payload-signing
-          Disable payload signing for object uploads [env: DISABLE_PAYLOAD_SIGNING=]
+          Disable payload signing for object uploads
       --disable-content-md5-header
           Disable Content-MD5 header for object uploads. It disables the ETag verification for the uploaded object.
-           [env: DISABLE_CONTENT_MD5_HEADER=]
+
       --disable-express-one-zone-additional-checksum
           Disable default additional checksum verification in Express One Zone storage class.
-            [env: DISABLE_EXPRESS_ONE_ZONE_ADDITIONAL_CHECKSUM=]
+
       --delete-excluded
           When used in combination with --delete options, supplied --filter-exclude-regex patterns will not prevent an object from being deleted.
-           [env: DELETE_EXCLUDED=]
+
       --if-match
           Add an If-Match header for PutObject/CopyObject/CompleteMultipartUpload/DeleteObject requests.
           This is for like an optimistic lock.
       --copy-source-if-match
           Add an x-amz-copy-source-if-match header for CopyObject/UploadPartCopy requests.
-          This is for like an optimistic lock. [env: COPY_SOURCE_IF_MATCH=]
+          This is for like an optimistic lock.
       --disable-multipart-source-if-match
           Do not pin the source reads of a multipart transfer to the ETag of the first chunk.
           By default, the ranged GetObject requests for parts 2..N (and the UploadPartCopy requests with
@@ -1791,37 +1791,37 @@ Advanced:
           A 412 (Precondition Failed) to these requests is treated as a modification of the source object, and
           the object is skipped with a warning. Use this option for S3-compatible storages that do not support
           If-Match on ranged requests (for example, storages that return weak ETags); otherwise, every object
-          transferred with multipart is skipped on every run. [env: DISABLE_MULTIPART_SOURCE_IF_MATCH=]
+          transferred with multipart is skipped on every run.
       --if-none-match
           Uploads the object only if the object key name does not already exist in the specified bucket.
           This is for like an optimistic lock.
       --max-delete <MAX_DELETE>
-          Don't delete more than a specified number of objects [env: MAX_DELETE=]
+          Don't delete more than a specified number of objects
       --ignore-glacier-warnings
-          Suppress warnings related to Amazon S3 Glacier storage class objects during GetObject requests [env: IGNORE_GLACIER_WARNINGS=]
+          Suppress warnings related to Amazon S3 Glacier storage class objects during GetObject requests
 
 Lua scripting support:
       --preprocess-callback-lua-script <PREPROCESS_CALLBACK_LUA_SCRIPT>
-          Path to the Lua script that is executed as preprocess callback [env: PREPROCESS_CALLBACK_LUA_SCRIPT=]
+          Path to the Lua script that is executed as preprocess callback
       --event-callback-lua-script <EVENT_CALLBACK_LUA_SCRIPT>
-          Path to the Lua script that is executed as event callback [env: EVENT_CALLBACK_LUA_SCRIPT=]
+          Path to the Lua script that is executed as event callback
       --filter-callback-lua-script <FILTER_CALLBACK_LUA_SCRIPT>
-          Path to the Lua script that is executed as filter callback [env: FILTER_CALLBACK_LUA_SCRIPT=]
+          Path to the Lua script that is executed as filter callback
       --allow-lua-os-library
-          Allow Lua OS and I/O library functions in the Lua script. [env: ALLOW_LUA_OS_LIBRARY=]
+          Allow Lua OS and I/O library functions in the Lua script.
       --lua-vm-memory-limit <LUA_VM_MEMORY_LIMIT>
           Memory limit for the Lua VM. Allow suffixes: KB, KiB, MB, MiB, GB, GiB.
           A suffix ending in a lowercase b means bits, not bytes (e.g. 8Mb = 1MB).
           Zero means no limit.
-          If the memory limit is exceeded, the whole process will be terminated. [env: LUA_VM_MEMORY_LIMIT=] [default: 64MiB]
+          If the memory limit is exceeded, the whole process will be terminated. [default: 64MiB]
       --lua-callback-timeout-milliseconds <LUA_CALLBACK_TIMEOUT_MILLISECONDS>
           Timeout in milliseconds for Lua callback execution.
           Zero means no timeout.
-          If the timeout is exceeded, the callback will be terminated with an error. [env: LUA_CALLBACK_TIMEOUT_MILLISECONDS=] [default: 10000]
+          If the timeout is exceeded, the callback will be terminated with an error. [default: 10000]
 
 Dangerous:
       --allow-lua-unsafe-vm  Allow unsafe Lua VM functions in the Lua script.
-                             It allows the Lua script to load unsafe standard libraries or C modules. [env: ALLOW_LUA_UNSAFE_VM=]
+                             It allows the Lua script to load unsafe standard libraries or C modules.
       --delete               Delete objects that exist in the target but not in the source.
                              Exclude filters other than --filter-exclude-regex will not prevent an object from being deleted.
                              With a local source, the sync fails if a file or directory vanishes, or a symlink's target is not found

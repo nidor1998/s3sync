@@ -134,13 +134,13 @@ mod tests {
     }
 
     #[test]
-    fn with_custom_value_sync_latest_options_disabled_by_env() {
+    fn with_custom_value_sync_latest_options_not_read_from_env() {
         if !is_child_process() {
             run_in_child_process(
-                "with_custom_value_sync_latest_options_disabled_by_env",
+                "with_custom_value_sync_latest_options_not_read_from_env",
                 &[
-                    ("SYNC_LATEST_TAGGING", "false"),
-                    ("SYNC_LATEST_OBJECT_ANNOTATIONS", "false"),
+                    ("SYNC_LATEST_TAGGING", "true"),
+                    ("SYNC_LATEST_OBJECT_ANNOTATIONS", "true"),
                 ],
             );
             return;
@@ -148,49 +148,13 @@ mod tests {
 
         init_dummy_tracing_subscriber();
 
-        // clap treats a value from an environment variable as present even when it is false, so
-        // a disabled option set in the environment must not be rejected as a conflict.
+        // These options conflict with --point-in-time, so this fails if they are read from the
+        // environment.
         let config = build_config_from_args(point_in_time_args()).unwrap();
 
         assert!(config.point_in_time.is_some());
         assert!(!config.sync_latest_tagging);
         assert!(!config.sync_latest_object_annotations);
-    }
-
-    #[test]
-    fn with_custom_value_conflict_sync_latest_tagging_enabled_by_env() {
-        if !is_child_process() {
-            run_in_child_process(
-                "with_custom_value_conflict_sync_latest_tagging_enabled_by_env",
-                &[("SYNC_LATEST_TAGGING", "true")],
-            );
-            return;
-        }
-
-        init_dummy_tracing_subscriber();
-
-        assert_eq!(
-            build_config_from_args(point_in_time_args()).unwrap_err(),
-            POINT_IN_TIME_SPECIFIED_WITH_SYNC_LATEST_OPTION
-        );
-    }
-
-    #[test]
-    fn with_custom_value_conflict_sync_latest_object_annotations_enabled_by_env() {
-        if !is_child_process() {
-            run_in_child_process(
-                "with_custom_value_conflict_sync_latest_object_annotations_enabled_by_env",
-                &[("SYNC_LATEST_OBJECT_ANNOTATIONS", "true")],
-            );
-            return;
-        }
-
-        init_dummy_tracing_subscriber();
-
-        assert_eq!(
-            build_config_from_args(point_in_time_args()).unwrap_err(),
-            POINT_IN_TIME_SPECIFIED_WITH_SYNC_LATEST_OPTION
-        );
     }
 
     #[test]

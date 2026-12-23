@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- [Breaking change] Only the options in the following sections of `--help` are now read from environment variables:
+  AWS Configuration, Source Options, Target Options, Performance and Encryption (except `--sse`, which has not been
+  read since v1.66.0). A variable set for an unrelated purpose could silently change what s3sync syncs, verifies or
+  deletes, or run a Lua script. Set the other options on the command line instead.
+    - The variables of the other options are now ignored without a warning. Check your environment before updating,
+      especially for `MAX_DELETE` and `FILTER_*` (e.g. `FILTER_EXCLUDE_REGEX`): without them, s3sync may transfer or
+      delete more objects than before.
+    - The options in the following sections are no longer read from environment variables: General, Filtering,
+      Update Checking, Verification, Multipart Settings, Metadata/Headers, Tagging, Object Annotation, Versioning,
+      Reporting, Tracing/Logging, Retry Options, Timeout Options, Advanced, Lua scripting support and Dangerous.
+    - `RUST_LOG` and the environment variables of the AWS SDK (e.g. `AWS_PROFILE`) are not affected, except
+      `AWS_MAX_ATTEMPTS`, which is now ignored. Use `--aws-max-attempts` instead.
+
 ## [1.66.0] - 2026-12-21
 
 An additional checksum (CRC64NVME) is now used by default with Amazon S3, and access points for directory buckets are
