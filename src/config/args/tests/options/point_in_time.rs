@@ -134,13 +134,13 @@ mod tests {
     }
 
     #[test]
-    fn with_custom_value_sync_latest_options_not_read_from_env() {
+    fn with_custom_value_sync_latest_options_in_env_rejected() {
         if !is_child_process() {
             run_in_child_process(
-                "with_custom_value_sync_latest_options_not_read_from_env",
+                "with_custom_value_sync_latest_options_in_env_rejected",
                 &[
-                    ("SYNC_LATEST_TAGGING", "true"),
-                    ("SYNC_LATEST_OBJECT_ANNOTATIONS", "true"),
+                    ("SYNC_LATEST_TAGGING", "false"),
+                    ("SYNC_LATEST_OBJECT_ANNOTATIONS", "false"),
                 ],
             );
             return;
@@ -148,13 +148,12 @@ mod tests {
 
         init_dummy_tracing_subscriber();
 
-        // These options conflict with --point-in-time, so this fails if they are read from the
-        // environment.
-        let config = build_config_from_args(point_in_time_args()).unwrap();
+        let error = build_config_from_args(point_in_time_args()).unwrap_err();
 
-        assert!(config.point_in_time.is_some());
-        assert!(!config.sync_latest_tagging);
-        assert!(!config.sync_latest_object_annotations);
+        assert!(error.contains("SYNC_LATEST_TAGGING (--sync-latest-tagging)"));
+        assert!(
+            error.contains("SYNC_LATEST_OBJECT_ANNOTATIONS (--sync-latest-object-annotations)")
+        );
     }
 
     #[test]

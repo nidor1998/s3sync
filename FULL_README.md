@@ -1710,36 +1710,36 @@ Reporting:
                                         It must be used with --report-sync-status.
 
 Tracing/Logging:
-      --json-tracing           Show trace as json format
-      --aws-sdk-tracing        Enable aws sdk tracing
-      --span-events-tracing    Show span event tracing
-      --disable-color-tracing  Disable ANSI terminal colors
-      --tracing-stderr         Output all tracing to stderr. By default, tracing messages are written to stdout.
+      --json-tracing           Show trace as json format [env: JSON_TRACING=]
+      --aws-sdk-tracing        Enable aws sdk tracing [env: AWS_SDK_TRACING=]
+      --span-events-tracing    Show span event tracing [env: SPAN_EVENTS_TRACING=]
+      --disable-color-tracing  Disable ANSI terminal colors [env: DISABLE_COLOR_TRACING=]
+      --tracing-stderr         Output all tracing to stderr. By default, tracing messages are written to stdout. [env: TRACING_STDERR=]
 
 Retry Options:
       --aws-max-attempts <max_attempts>
-          Maximum retry attempts that s3sync retry handler use [default: 10]
+          Maximum retry attempts that s3sync retry handler use [env: AWS_MAX_ATTEMPTS=] [default: 10]
       --initial-backoff-milliseconds <initial_backoff>
           A multiplier value used when calculating backoff times as part of an exponential backoff with jitter strategy.
-           [default: 100]
+           [env: INITIAL_BACKOFF_MILLISECONDS=] [default: 100]
       --force-retry-count <FORCE_RETRY_COUNT>
-          Maximum force retry attempts that s3sync retry handler use [default: 5]
+          Maximum force retry attempts that s3sync retry handler use [env: FORCE_RETRY_COUNT=] [default: 5]
       --force-retry-interval-milliseconds <force_retry_interval>
           Sleep interval (milliseconds) between s3sync force retries on error.
-           [default: 1000]
+           [env: FORCE_RETRY_INTERVAL_MILLISECONDS=] [default: 1000]
 
 Timeout Options:
       --operation-timeout-milliseconds <operation_timeout>
           Operation timeout (milliseconds). For details, see the AWS SDK for Rust TimeoutConfig documentation.
-          The default has no timeout.
+          The default has no timeout. [env: OPERATION_TIMEOUT_MILLISECONDS=]
       --operation-attempt-timeout-milliseconds <operation_attempt_timeout>
           Operation attempt timeout (milliseconds). For details, see the AWS SDK for Rust TimeoutConfig documentation.
-          The default has no timeout.
+          The default has no timeout. [env: OPERATION_ATTEMPT_TIMEOUT_MILLISECONDS=]
       --connect-timeout-milliseconds <connect_timeout>
           Connect timeout (milliseconds).The default has AWS SDK default timeout (Currently 3100 milliseconds).
-
+           [env: CONNECT_TIMEOUT_MILLISECONDS=]
       --read-timeout-milliseconds <read_timeout>
-          Read timeout (milliseconds). The default has no timeout.
+          Read timeout (milliseconds). The default has no timeout. [env: READ_TIMEOUT_MILLISECONDS=]
 
 Advanced:
       --warn-as-error

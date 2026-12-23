@@ -36,6 +36,7 @@ use std::sync::Arc;
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 
+mod removed_env;
 mod tests;
 mod value_parser;
 
@@ -753,23 +754,24 @@ It must be used with --report-sync-status."#
     report_annotations_sync_status: bool,
 
     /// Show trace as json format.
-    #[arg(long, default_value_t = DEFAULT_JSON_TRACING, help_heading = "Tracing/Logging")]
+    #[arg(long, env, default_value_t = DEFAULT_JSON_TRACING, help_heading = "Tracing/Logging")]
     json_tracing: bool,
 
     /// Enable aws sdk tracing.
-    #[arg(long, default_value_t = DEFAULT_AWS_SDK_TRACING, help_heading = "Tracing/Logging")]
+    #[arg(long, env, default_value_t = DEFAULT_AWS_SDK_TRACING, help_heading = "Tracing/Logging")]
     aws_sdk_tracing: bool,
 
     /// Show span event tracing.
-    #[arg(long, default_value_t = DEFAULT_SPAN_EVENTS_TRACING, help_heading = "Tracing/Logging")]
+    #[arg(long, env, default_value_t = DEFAULT_SPAN_EVENTS_TRACING, help_heading = "Tracing/Logging")]
     span_events_tracing: bool,
 
     /// Disable ANSI terminal colors.
-    #[arg(long, default_value_t = DEFAULT_DISABLE_COLOR_TRACING, help_heading = "Tracing/Logging")]
+    #[arg(long, env, default_value_t = DEFAULT_DISABLE_COLOR_TRACING, help_heading = "Tracing/Logging")]
     disable_color_tracing: bool,
 
     #[arg(
         long,
+        env,
         default_value_t = DEFAULT_TRACING_STDERR,
         help_heading = "Tracing/Logging",
         long_help = r#"Output all tracing to stderr. By default, tracing messages are written to stdout."#
@@ -777,25 +779,26 @@ It must be used with --report-sync-status."#
     tracing_stderr: bool,
 
     /// Maximum retry attempts that s3sync retry handler use
-    #[arg(long, default_value_t = DEFAULT_AWS_MAX_ATTEMPTS, value_name = "max_attempts", help_heading = "Retry Options")]
+    #[arg(long, env, default_value_t = DEFAULT_AWS_MAX_ATTEMPTS, value_name = "max_attempts", help_heading = "Retry Options")]
     aws_max_attempts: u32,
 
-    #[arg(long, default_value_t = DEFAULT_INITIAL_BACKOFF_MILLISECONDS, value_name = "initial_backoff", help_heading = "Retry Options",
+    #[arg(long, env, default_value_t = DEFAULT_INITIAL_BACKOFF_MILLISECONDS, value_name = "initial_backoff", help_heading = "Retry Options",
     long_help=r#"A multiplier value used when calculating backoff times as part of an exponential backoff with jitter strategy.
 "#)]
     initial_backoff_milliseconds: u64,
 
     /// Maximum force retry attempts that s3sync retry handler use
-    #[arg(long, default_value_t = DEFAULT_FORCE_RETRY_COUNT, help_heading = "Retry Options")]
+    #[arg(long, env, default_value_t = DEFAULT_FORCE_RETRY_COUNT, help_heading = "Retry Options")]
     force_retry_count: u32,
 
-    #[arg(long, default_value_t = DEFAULT_FORCE_RETRY_INTERVAL_MILLISECONDS, value_name = "force_retry_interval", help_heading = "Retry Options",
+    #[arg(long, env, default_value_t = DEFAULT_FORCE_RETRY_INTERVAL_MILLISECONDS, value_name = "force_retry_interval", help_heading = "Retry Options",
     long_help=r#"Sleep interval (milliseconds) between s3sync force retries on error.
 "#)]
     force_retry_interval_milliseconds: u64,
 
     #[arg(
         long,
+        env,
         value_name = "operation_timeout",
         help_heading = "Timeout Options",
         long_help = r#"Operation timeout (milliseconds). For details, see the AWS SDK for Rust TimeoutConfig documentation.
@@ -805,6 +808,7 @@ The default has no timeout."#
 
     #[arg(
         long,
+        env,
         value_name = "operation_attempt_timeout",
         help_heading = "Timeout Options",
         long_help = r#"Operation attempt timeout (milliseconds). For details, see the AWS SDK for Rust TimeoutConfig documentation.
@@ -814,6 +818,7 @@ The default has no timeout."#
 
     #[arg(
         long,
+        env,
         value_name = "connect_timeout",
         help_heading = "Timeout Options",
         long_help = r#"Connect timeout (milliseconds).The default has AWS SDK default timeout (Currently 3100 milliseconds).
@@ -823,6 +828,7 @@ The default has no timeout."#
 
     #[arg(
         long,
+        env,
         value_name = "read_timeout",
         help_heading = "Timeout Options",
         long_help = r#"Read timeout (milliseconds). The default has no timeout."#
@@ -1924,6 +1930,10 @@ impl TryFrom<CLIArgs> for Config {
     type Error = String;
 
     fn try_from(value: CLIArgs) -> Result<Self, Self::Error> {
+        // Generating a completion script syncs nothing, and shell profiles may run it.
+        if value.auto_complete_shell.is_none() {
+            removed_env::check_removed_env_vars(|name| std::env::var_os(name))?;
+        }
         value.validate_storage_config()?;
 
         let original_cloned_value = value.clone();
