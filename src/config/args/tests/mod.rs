@@ -15,20 +15,23 @@ fn is_express_onezone_storage_test() {
     assert!(!is_express_onezone_storage("bucket"));
 }
 
-// Only the options for connecting to the storages, performance and encryption are read from the
-// environment. The others decide what is synced, verified or deleted, so a variable set for an
-// unrelated purpose must not silently change them.
+// Only the options for connecting to the storages, performance, encryption, logging, retries and
+// timeouts are read from the environment. The others decide what is synced, verified or deleted, so
+// a variable set for an unrelated purpose must not silently change them.
 #[test]
 fn only_options_of_allowed_categories_are_read_from_env() {
     use super::*;
     use clap::CommandFactory;
 
-    const ENV_CATEGORIES: [&str; 5] = [
+    const ENV_CATEGORIES: [&str; 8] = [
         "AWS Configuration",
         "Source Options",
         "Target Options",
         "Performance",
         "Encryption",
+        "Tracing/Logging",
+        "Retry Options",
+        "Timeout Options",
     ];
     // The variable name SSE is too generic. AWS_CONFIG_FILE and AWS_SHARED_CREDENTIALS_FILE are read
     // by the SDK itself, which expands `~` and ignores a missing file.

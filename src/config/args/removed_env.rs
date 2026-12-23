@@ -6,8 +6,7 @@ use std::ffi::OsString;
 /// without `MAX_DELETE` or `FILTER_EXCLUDE_REGEX`), so they are rejected instead.
 ///
 /// `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` are not included, because the AWS SDK still
-/// reads them. `AWS_MAX_ATTEMPTS` is not included either, because it is a standard AWS SDK variable
-/// that is often set for other tools, and ignoring it only changes the number of retries.
+/// reads them.
 pub(super) const REMOVED_ENV_VARS: &[&str] = &[
     "SHOW_NO_PROGRESS",
     "SERVER_SIDE_COPY",
@@ -53,18 +52,6 @@ pub(super) const REMOVED_ENV_VARS: &[&str] = &[
     "REPORT_METADATA_SYNC_STATUS",
     "REPORT_TAGGING_SYNC_STATUS",
     "REPORT_ANNOTATIONS_SYNC_STATUS",
-    "JSON_TRACING",
-    "AWS_SDK_TRACING",
-    "SPAN_EVENTS_TRACING",
-    "DISABLE_COLOR_TRACING",
-    "TRACING_STDERR",
-    "INITIAL_BACKOFF_MILLISECONDS",
-    "FORCE_RETRY_COUNT",
-    "FORCE_RETRY_INTERVAL_MILLISECONDS",
-    "OPERATION_TIMEOUT_MILLISECONDS",
-    "OPERATION_ATTEMPT_TIMEOUT_MILLISECONDS",
-    "CONNECT_TIMEOUT_MILLISECONDS",
-    "READ_TIMEOUT_MILLISECONDS",
     "WARN_AS_ERROR",
     "IGNORE_SYMLINKS",
     "HEAD_EACH_TARGET",

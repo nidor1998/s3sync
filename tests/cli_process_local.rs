@@ -197,8 +197,9 @@ fn supported_and_aws_sdk_env_vars_are_accepted() {
         // Read by the AWS SDK.
         ("AWS_CONFIG_FILE", "/nonexistent/config"),
         ("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent/credentials"),
-        // Ignored, because it is often set for other tools.
+        ("JSON_TRACING", "true"),
         ("AWS_MAX_ATTEMPTS", "5"),
+        ("READ_TIMEOUT_MILLISECONDS", "1000"),
     ]);
 
     assert!(output.status.success());
