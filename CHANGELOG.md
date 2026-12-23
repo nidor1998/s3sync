@@ -18,7 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       value is, even if the option is also specified on the command line. Ignoring it could make s3sync transfer or
       delete more objects than before (e.g. without `MAX_DELETE` or `FILTER_EXCLUDE_REGEX`). The error lists the
       variables to unset and the corresponding options.
-    - The variables that have not been read since v1.66.0 (e.g. `DELETE`, `DRY_RUN`) are still ignored.
+    - This includes the variables that have not been read since v1.66.0, which v1.66.0 ignored: `DRY_RUN`, `DELETE`,
+      `IF_MATCH`, `IF_NONE_MATCH`, `CONTENT_TYPE`, `CONTENT_ENCODING`, `CONTENT_LANGUAGE`, `CONTENT_DISPOSITION`,
+      `CACHE_CONTROL`, `EXPIRES`, `METADATA`, `TAGGING`, `ACL` and `SSE`. Their names are generic, so unset them for
+      s3sync (e.g. `env -u DELETE s3sync ...`) if another tool needs them.
     - The options in the following sections are no longer read from environment variables: General, Filtering,
       Update Checking, Verification, Multipart Settings, Metadata/Headers, Tagging, Object Annotation, Versioning,
       Reporting, Advanced, Lua scripting support and Dangerous.
