@@ -16,7 +16,7 @@ use aws_sdk_s3::types::{
     BucketInfo, BucketLocationConstraint, BucketType, BucketVersioningStatus, ChecksumAlgorithm,
     ChecksumMode, CreateBucketConfiguration, DataRedundancy, LocationInfo, LocationType, Object,
     ObjectVersion, ServerSideEncryption, ServerSideEncryptionByDefault,
-    ServerSideEncryptionConfiguration, ServerSideEncryptionRule, Tag, Tagging,
+    ServerSideEncryptionConfiguration, ServerSideEncryptionRule, StorageClass, Tag, Tagging,
     VersioningConfiguration,
 };
 use aws_smithy_types::checksum_config::RequestChecksumCalculation::WhenRequired;
@@ -585,6 +585,44 @@ impl TestHelper {
             .send()
             .await
             .unwrap();
+    }
+
+    pub async fn put_sized_object_with_storage_class(
+        &self,
+        bucket: &str,
+        key: &str,
+        size: usize,
+        storage_class: StorageClass,
+    ) {
+        let mut buffer = Vec::<u8>::with_capacity(size);
+        buffer.resize_with(size, Default::default);
+        let stream = ByteStream::from(buffer);
+
+        self.client
+            .put_object()
+            .bucket(bucket)
+            .key(key)
+            .storage_class(storage_class)
+            .body(stream)
+            .send()
+            .await
+            .unwrap();
+    }
+
+    pub async fn list_multipart_upload_keys(&self, bucket: &str) -> Vec<String> {
+        let list_multipart_uploads_output = self
+            .client
+            .list_multipart_uploads()
+            .bucket(bucket)
+            .send()
+            .await
+            .unwrap();
+
+        list_multipart_uploads_output
+            .uploads()
+            .iter()
+            .map(|upload| upload.key().unwrap().to_string())
+            .collect()
     }
 
     pub async fn put_empty_object(&self, bucket: &str, key: &str) {

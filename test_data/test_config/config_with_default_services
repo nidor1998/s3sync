@@ -1,0 +1,7 @@
+[default]
+region = eu-central-1
+services = default-services
+
+[services default-services]
+s3 =
+  endpoint_url = https://default.endpoint.local

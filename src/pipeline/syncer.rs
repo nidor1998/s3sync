@@ -1368,10 +1368,13 @@ impl ObjectSyncer {
     }
 
     async fn handle_put_object_error(&self, key: &str, e: Error) -> Result<()> {
-        // The modified-source and force-retry branches of sync_object_with_force_retry() record
-        // the warning and emit the event, so do not record it twice.
+        // The modified-source, force-retry and Glacier branches of sync_object_with_force_retry()
+        // record the warning and emit the event, so do not record it twice. A Glacier
+        // InvalidObjectState reaches here from CopyObject/UploadPartCopy with --server-side-copy,
+        // and --ignore-glacier-warnings must leave no warning.
         if source_object_modified_warning_message(&e, false).is_some()
             || is_force_retryable_error(&e)
+            || is_invalid_object_state_error(&e)
         {
             return Err(e);
         }
@@ -3047,7 +3050,30 @@ fn is_invalid_object_state_error(result: &Error) -> bool {
         }
     }
 
+    // With --server-side-copy, the archived source object is rejected by CopyObject or
+    // UploadPartCopy. S3 answers InvalidObjectState; the SDK models ObjectNotInActiveTierError for
+    // CopyObject, so both are accepted.
+    if let Some(SdkError::ServiceError(e)) =
+        result.downcast_ref::<SdkError<CopyObjectError, Response<SdkBody>>>()
+    {
+        if let Some(code) = e.err().meta().code() {
+            return is_archived_copy_source_error_code(code);
+        }
+    }
+
+    if let Some(SdkError::ServiceError(e)) =
+        result.downcast_ref::<SdkError<UploadPartCopyError, Response<SdkBody>>>()
+    {
+        if let Some(code) = e.err().meta().code() {
+            return is_archived_copy_source_error_code(code);
+        }
+    }
+
     false
+}
+
+fn is_archived_copy_source_error_code(code: &str) -> bool {
+    code == "InvalidObjectState" || code == "ObjectNotInActiveTierError"
 }
 
 fn tag_set_to_map(tag_set: &[Tag]) -> HashMap<String, String> {
@@ -3914,6 +3940,59 @@ mod tests {
         assert!(!is_invalid_object_state_error(&anyhow!(
             build_copy_object_precondition_failed_error()
         )));
+
+        // With --server-side-copy, an archived source object is rejected by CopyObject (single
+        // part) or UploadPartCopy (multipart), not by GetObject.
+        assert!(is_invalid_object_state_error(&anyhow!(
+            build_copy_object_archived_source_error("InvalidObjectState")
+        )));
+        assert!(is_invalid_object_state_error(&anyhow!(
+            build_copy_object_archived_source_error("ObjectNotInActiveTierError")
+        )));
+        assert!(is_invalid_object_state_error(&anyhow!(
+            build_upload_part_copy_archived_source_error("InvalidObjectState")
+        )));
+        assert!(is_invalid_object_state_error(&anyhow!(
+            build_upload_part_copy_archived_source_error("ObjectNotInActiveTierError")
+        )));
+        // A failed part copy reaches the syncer with the context of the multipart upload.
+        assert!(is_invalid_object_state_error(
+            &anyhow!(build_upload_part_copy_archived_source_error(
+                "InvalidObjectState"
+            ))
+            .context("upload_parts() failed.")
+        ));
+
+        assert!(!is_invalid_object_state_error(&anyhow!(
+            build_copy_object_access_denied_error()
+        )));
+        assert!(!is_invalid_object_state_error(&anyhow!(
+            build_upload_part_copy_access_denied_error()
+        )));
+    }
+
+    fn build_copy_object_archived_source_error(
+        code: &str,
+    ) -> SdkError<CopyObjectError, Response<SdkBody>> {
+        let unhandled_error = CopyObjectError::generic(
+            aws_sdk_s3::error::ErrorMetadata::builder()
+                .code(code)
+                .build(),
+        );
+        let response = Response::new(StatusCode::try_from(403).unwrap(), SdkBody::from(r#""#));
+        SdkError::service_error(unhandled_error, response)
+    }
+
+    fn build_upload_part_copy_archived_source_error(
+        code: &str,
+    ) -> SdkError<UploadPartCopyError, Response<SdkBody>> {
+        let unhandled_error = UploadPartCopyError::generic(
+            aws_sdk_s3::error::ErrorMetadata::builder()
+                .code(code)
+                .build(),
+        );
+        let response = Response::new(StatusCode::try_from(403).unwrap(), SdkBody::from(r#""#));
+        SdkError::service_error(unhandled_error, response)
     }
 
     #[test]
@@ -5854,6 +5933,28 @@ mod tests {
             .await;
 
         assert!(is_force_retryable_error(&result.unwrap_err()));
+        assert!(!has_warning.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn handle_put_object_error_invalid_object_state_records_no_warning() {
+        init_dummy_tracing_subscriber();
+
+        let (syncer, has_warning) = create_object_syncer_for_put_object_error_test(false).await;
+
+        // With --server-side-copy, an archived source object fails in CopyObject. The Glacier
+        // branch of sync_object_with_force_retry() records the warning (or nothing with
+        // --ignore-glacier-warnings), so it must not be recorded here as well.
+        let result = syncer
+            .handle_put_object_error(
+                "key",
+                anyhow!(build_copy_object_archived_source_error(
+                    "InvalidObjectState"
+                )),
+            )
+            .await;
+
+        assert!(is_invalid_object_state_error(&result.unwrap_err()));
         assert!(!has_warning.load(std::sync::atomic::Ordering::SeqCst));
     }
 

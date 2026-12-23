@@ -1444,9 +1444,9 @@ General:
 
 AWS Configuration:
       --aws-config-file <FILE>
-          Location of the file that the AWS CLI uses to store configuration profiles [env: AWS_CONFIG_FILE=]
+          Location of the file that the AWS CLI uses to store configuration profiles
       --aws-shared-credentials-file <FILE>
-          Location of the file that the AWS CLI uses to store access keys [env: AWS_SHARED_CREDENTIALS_FILE=]
+          Location of the file that the AWS CLI uses to store access keys
       --source-profile <SOURCE_PROFILE>
           Source AWS CLI profile [env: SOURCE_PROFILE=]
       --source-access-key <SOURCE_ACCESS_KEY>

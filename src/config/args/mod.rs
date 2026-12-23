@@ -255,12 +255,14 @@ pub struct CLIArgs {
 It cannot work with between different object storages or regions."#)]
     server_side_copy: bool,
 
+    // Not read from AWS_CONFIG_FILE / AWS_SHARED_CREDENTIALS_FILE: the SDK reads them itself, with
+    // `~` expanded and a missing file treated as empty. A path given here is read as is and must exist.
     /// Location of the file that the AWS CLI uses to store configuration profiles
-    #[arg(long, env, value_name = "FILE", help_heading = "AWS Configuration")]
+    #[arg(long, value_name = "FILE", help_heading = "AWS Configuration")]
     aws_config_file: Option<PathBuf>,
 
     /// Location of the file that the AWS CLI uses to store access keys
-    #[arg(long, env, value_name = "FILE", help_heading = "AWS Configuration")]
+    #[arg(long, value_name = "FILE", help_heading = "AWS Configuration")]
     aws_shared_credentials_file: Option<PathBuf>,
 
     /// Source AWS CLI profile

@@ -243,8 +243,9 @@ correctly.
       `0` for success, `1` for error, `2` for invalid arguments, `3` for warnings(e.g., ETag mismatch), `130` for
       interruption by Ctrl-C (SIGINT), `101` for abnormal termination (e.g., Rust panic, it's a bug of s3sync)
     - Supports connection, performance and encryption options via environment variables  
-      Only the options in the following sections of `--help` are read from environment variables (except `--sse`):
-      AWS Configuration, Source Options, Target Options, Performance and Encryption.  
+      Only the options in the following sections of `--help` are read from environment variables (except `--sse`,
+      `--aws-config-file` and `--aws-shared-credentials-file`): AWS Configuration, Source Options, Target Options,
+      Performance and Encryption. `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` are read by the AWS SDK.  
       The other options must be specified on the command line, so that a variable set for another purpose cannot change
       what s3sync does.
 

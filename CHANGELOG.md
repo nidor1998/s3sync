@@ -11,8 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [Breaking change] Only the options in the following sections of `--help` are now read from environment variables:
   AWS Configuration, Source Options, Target Options, Performance and Encryption (except `--sse`, which has not been
-  read since v1.66.0). A variable set for an unrelated purpose could silently change what s3sync syncs, verifies or
-  deletes, or run a Lua script. Set the other options on the command line instead.
+  read since v1.66.0, and `--aws-config-file` / `--aws-shared-credentials-file`). A variable set for an unrelated
+  purpose could silently change what s3sync syncs, verifies or deletes, or run a Lua script. Set the other options on
+  the command line instead.
     - The variables of the other options are now ignored without a warning. Check your environment before updating,
       especially for `MAX_DELETE` and `FILTER_*` (e.g. `FILTER_EXCLUDE_REGEX`): without them, s3sync may transfer or
       delete more objects than before.
@@ -21,6 +22,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       Reporting, Tracing/Logging, Retry Options, Timeout Options, Advanced, Lua scripting support and Dangerous.
     - `RUST_LOG` and the environment variables of the AWS SDK (e.g. `AWS_PROFILE`) are not affected, except
       `AWS_MAX_ATTEMPTS`, which is now ignored. Use `--aws-max-attempts` instead.
+    - `AWS_CONFIG_FILE` / `AWS_SHARED_CREDENTIALS_FILE` are no longer read into `--aws-config-file` /
+      `--aws-shared-credentials-file`. The AWS SDK still reads them, as the AWS CLI does: `~` is expanded, and a
+      missing file is ignored. Before, with `--source-profile` / `--target-profile`, s3sync read the path as is and
+      failed if the file did not exist.
+
+### Fixed
+
+- Fixed the sync failing with `--server-side-copy` when a source object is archived (e.g. in Glacier Flexible
+  Retrieval or Deep Archive, and not restored). The failed `CopyObject` / `UploadPartCopy` was not recognized as a
+  Glacier `InvalidObjectState`, so the sync exited with an error even with `--ignore-glacier-warnings`. Such an object
+  is now skipped with a warning (an error with `--warn-as-error`), or silently with `--ignore-glacier-warnings`, as
+  without `--server-side-copy`.
+- Fixed `--aws-config-file` / `--aws-shared-credentials-file` being ignored without `--source-profile` /
+  `--target-profile`. The endpoint URL, the region and the credentials were silently read from the default files
+  (`~/.aws/config`, `~/.aws/credentials`) instead, so s3sync could sync or delete objects in a different storage
+  than intended. The custom files are now read with any credential, as `AWS_CONFIG_FILE` /
+  `AWS_SHARED_CREDENTIALS_FILE` are: without a profile, the profile in `AWS_PROFILE` (otherwise `default`) is used.
+  If you pass these options without a profile, check the `default` profile of the custom files before updating.
 
 ## [1.66.0] - 2026-12-21
 

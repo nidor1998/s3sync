@@ -30,8 +30,9 @@ fn only_options_of_allowed_categories_are_read_from_env() {
         "Performance",
         "Encryption",
     ];
-    // The variable name SSE is too generic.
-    const NO_ENV_OPTIONS: [&str; 1] = ["sse"];
+    // The variable name SSE is too generic. AWS_CONFIG_FILE and AWS_SHARED_CREDENTIALS_FILE are read
+    // by the SDK itself, which expands `~` and ignores a missing file.
+    const NO_ENV_OPTIONS: [&str; 3] = ["sse", "aws_config_file", "aws_shared_credentials_file"];
 
     for arg in CLIArgs::command().get_arguments() {
         let name = arg.get_id().as_str();
