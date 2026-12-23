@@ -15,40 +15,35 @@ fn is_express_onezone_storage_test() {
     assert!(!is_express_onezone_storage("bucket"));
 }
 
-// These option names are too generic to be read from the environment: a variable such as
-// DELETE, DRY_RUN or CONTENT_TYPE may be set by a shell, a CI system or another tool for an
-// unrelated purpose, and would silently change what s3sync does.
+// Only the options for connecting to the storages, performance and encryption are read from the
+// environment. The others decide what is synced, verified or deleted, so a variable set for an
+// unrelated purpose must not silently change them.
 #[test]
-fn generic_option_names_are_not_read_from_env() {
+fn only_options_of_allowed_categories_are_read_from_env() {
     use super::*;
     use clap::CommandFactory;
 
-    const NO_ENV_OPTIONS: [&str; 14] = [
-        "dry_run",
-        "delete",
-        "metadata",
-        "acl",
-        "sse",
-        "expires",
-        "tagging",
-        "content_type",
-        "content_encoding",
-        "content_language",
-        "content_disposition",
-        "cache_control",
-        "if_match",
-        "if_none_match",
+    const ENV_CATEGORIES: [&str; 5] = [
+        "AWS Configuration",
+        "Source Options",
+        "Target Options",
+        "Performance",
+        "Encryption",
     ];
+    // The variable name SSE is too generic. AWS_CONFIG_FILE and AWS_SHARED_CREDENTIALS_FILE are read
+    // by the SDK itself, which expands `~` and ignores a missing file.
+    const NO_ENV_OPTIONS: [&str; 3] = ["sse", "aws_config_file", "aws_shared_credentials_file"];
 
-    let command = CLIArgs::command();
-    for name in NO_ENV_OPTIONS {
-        let arg = command
-            .get_arguments()
-            .find(|arg| arg.get_id() == name)
-            .unwrap_or_else(|| panic!("option {name} not found"));
-        assert!(
-            arg.get_env().is_none(),
-            "option {name} must not be read from an environment variable"
+    for arg in CLIArgs::command().get_arguments() {
+        let name = arg.get_id().as_str();
+        let expected = arg
+            .get_help_heading()
+            .is_some_and(|heading| ENV_CATEGORIES.contains(&heading))
+            && !NO_ENV_OPTIONS.contains(&name);
+        assert_eq!(
+            arg.get_env().is_some(),
+            expected,
+            "unexpected environment variable support of option {name}"
         );
     }
 }

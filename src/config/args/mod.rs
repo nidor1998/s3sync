@@ -247,20 +247,22 @@ pub struct CLIArgs {
     dry_run: bool,
 
     /// Don't show the progress bar.
-    #[arg(long, env, default_value_t = DEFAULT_SHOW_NO_PROGRESS, help_heading = "General")]
+    #[arg(long, default_value_t = DEFAULT_SHOW_NO_PROGRESS, help_heading = "General")]
     show_no_progress: bool,
 
-    #[arg(long, env, default_value_t = DEFAULT_SERVER_SIDE_COPY, help_heading = "General",
+    #[arg(long, default_value_t = DEFAULT_SERVER_SIDE_COPY, help_heading = "General",
     long_help = r#"Use server-side copy. This option is only available both source and target are S3 storage.
 It cannot work with between different object storages or regions."#)]
     server_side_copy: bool,
 
+    // Not read from AWS_CONFIG_FILE / AWS_SHARED_CREDENTIALS_FILE: the SDK reads them itself, with
+    // `~` expanded and a missing file treated as empty. A path given here is read as is and must exist.
     /// Location of the file that the AWS CLI uses to store configuration profiles
-    #[arg(long, env, value_name = "FILE", help_heading = "AWS Configuration")]
+    #[arg(long, value_name = "FILE", help_heading = "AWS Configuration")]
     aws_config_file: Option<PathBuf>,
 
     /// Location of the file that the AWS CLI uses to store access keys
-    #[arg(long, env, value_name = "FILE", help_heading = "AWS Configuration")]
+    #[arg(long, value_name = "FILE", help_heading = "AWS Configuration")]
     aws_shared_credentials_file: Option<PathBuf>,
 
     /// Source AWS CLI profile
@@ -357,7 +359,6 @@ Valid choices: STANDARD | REDUCED_REDUNDANCY | STANDARD_IA | ONEZONE_IA | INTELL
 
     #[arg(
         long,
-        env,
         value_parser = parse_rfc3339_utc,
         help_heading = "Filtering",
         long_help = r#"Sync only objects older than given time (RFC3339 datetime).
@@ -367,7 +368,6 @@ Example: 2023-02-19T12:00:00Z"#
 
     #[arg(
         long,
-        env,
         value_parser = parse_rfc3339_utc,
         help_heading = "Filtering",
         long_help = r#"Sync only objects newer than OR EQUAL TO given time (RFC3339 datetime).
@@ -375,25 +375,25 @@ Example: 2023-02-19T12:00:00Z"#
     )]
     filter_mtime_after: Option<OffsetDateTime>,
 
-    #[arg(long, env, value_parser = human_bytes::check_human_bytes_without_limit, help_heading = "Filtering", long_help=r#"Sync only objects smaller than given size.
+    #[arg(long, value_parser = human_bytes::check_human_bytes_without_limit, help_heading = "Filtering", long_help=r#"Sync only objects smaller than given size.
 Allow suffixes: KB, KiB, MB, MiB, GB, GiB, TB, TiB
 A suffix ending in a lowercase b means bits, not bytes (e.g. 8Mb = 1MB)."#)]
     filter_smaller_size: Option<String>,
 
-    #[arg(long, env, value_parser = human_bytes::check_human_bytes_without_limit, help_heading = "Filtering", long_help=r#"Sync only objects larger than OR EQUAL TO given size.
+    #[arg(long, value_parser = human_bytes::check_human_bytes_without_limit, help_heading = "Filtering", long_help=r#"Sync only objects larger than OR EQUAL TO given size.
 Allow suffixes: KB, KiB, MB, MiB, GB, GiB, TB, TiB
 A suffix ending in a lowercase b means bits, not bytes (e.g. 8Mb = 1MB)."#)]
     filter_larger_size: Option<String>,
 
     /// Sync only objects that match a given regular expression.
-    #[arg(long, env, value_parser = crate::config::args::value_parser::regex::parse_regex, help_heading = "Filtering")]
+    #[arg(long, value_parser = crate::config::args::value_parser::regex::parse_regex, help_heading = "Filtering")]
     filter_include_regex: Option<String>,
 
     /// Do not sync objects that match a given regular expression.
-    #[arg(long, env, value_parser = crate::config::args::value_parser::regex::parse_regex, help_heading = "Filtering")]
+    #[arg(long, value_parser = crate::config::args::value_parser::regex::parse_regex, help_heading = "Filtering")]
     filter_exclude_regex: Option<String>,
 
-    #[arg(long, env, value_parser = crate::config::args::value_parser::regex::parse_regex, help_heading = "Filtering",
+    #[arg(long, value_parser = crate::config::args::value_parser::regex::parse_regex, help_heading = "Filtering",
     long_help = r#"Sync only objects that have Content-Type matching a given regular expression.
 If the source is local storage, Content-Type is guessed by the file extension,
 Unless --no-guess-mime-type is specified.
@@ -401,7 +401,7 @@ It may take an extra API call to get Content-Type of the object.
 "#)]
     filter_include_content_type_regex: Option<String>,
 
-    #[arg(long, env, value_parser = crate::config::args::value_parser::regex::parse_regex, help_heading = "Filtering",
+    #[arg(long, value_parser = crate::config::args::value_parser::regex::parse_regex, help_heading = "Filtering",
     long_help=r#"Do not sync objects that have Content-Type matching a given regular expression.
 If the source is local storage, Content-Type is guessed by the file extension,
 Unless --no-guess-mime-type is specified.
@@ -409,7 +409,7 @@ It may take an extra API call to get Content-Type of the object.
 "#)]
     filter_exclude_content_type_regex: Option<String>,
 
-    #[arg(long, env, value_parser = crate::config::args::value_parser::regex::parse_regex, help_heading = "Filtering",
+    #[arg(long, value_parser = crate::config::args::value_parser::regex::parse_regex, help_heading = "Filtering",
     long_help=r#"Sync only objects that have metadata matching a given regular expression.
 Keys(lowercase) must be sorted in alphabetical order, and comma separated.
 This filter is applied after all other filters(except tag filters).
@@ -418,7 +418,7 @@ It may take an extra API call to get metadata of the object.
 Example: "key1=(value1|value2),key2=value2""#)]
     filter_include_metadata_regex: Option<String>,
 
-    #[arg(long, env, value_parser = crate::config::args::value_parser::regex::parse_regex, help_heading = "Filtering",
+    #[arg(long, value_parser = crate::config::args::value_parser::regex::parse_regex, help_heading = "Filtering",
     long_help=r#"Do not sync objects that have metadata matching a given regular expression.
 Keys(lowercase) must be sorted in alphabetical order, and comma separated.
 This filter is applied after all other filters(except tag filters).
@@ -427,7 +427,7 @@ It may take an extra API call to get metadata of the object.
 Example: "key1=(value1|value2),key2=value2""#)]
     filter_exclude_metadata_regex: Option<String>,
 
-    #[arg(long, env, value_parser = crate::config::args::value_parser::regex::parse_regex, help_heading = "Filtering",
+    #[arg(long, value_parser = crate::config::args::value_parser::regex::parse_regex, help_heading = "Filtering",
     long_help=r#"Sync only objects that have tag matching a given regular expression.
 Keys must be sorted in alphabetical order, and '&' separated.
 This filter is applied after all other filters.
@@ -436,7 +436,7 @@ It takes an extra API call to get tags of the object.
 Example: "key1=(value1|value2)&key2=value2""#)]
     filter_include_tag_regex: Option<String>,
 
-    #[arg(long, env, value_parser = crate::config::args::value_parser::regex::parse_regex, help_heading = "Filtering",
+    #[arg(long, value_parser = crate::config::args::value_parser::regex::parse_regex, help_heading = "Filtering",
     long_help=r#"Do not sync objects that have tag matching a given regular expression.
 Keys must be sorted in alphabetical order, and '&' separated.
 This filter is applied after all other filters.
@@ -446,58 +446,58 @@ Example: "key1=(value1|value2)&key2=value2""#)]
     filter_exclude_tag_regex: Option<String>,
 
     /// Do not update checking(ListObjectsV2) for modification in the target storage.
-    #[arg(long, env, conflicts_with_all = ["enable_versioning"], default_value_t = DEFAULT_REMOVE_MODIFIED_FILTER, help_heading = "Update Checking")]
+    #[arg(long, conflicts_with_all = ["enable_versioning"], default_value_t = DEFAULT_REMOVE_MODIFIED_FILTER, help_heading = "Update Checking")]
     remove_modified_filter: bool,
 
     /// Use object size for update checking.
-    #[arg(long, env, conflicts_with_all = ["enable_versioning", "check_etag", "check_mtime_and_etag", "check_mtime_and_additional_checksum"], default_value_t = DEFAULT_CHECK_SIZE, help_heading = "Update Checking")]
+    #[arg(long, conflicts_with_all = ["enable_versioning", "check_etag", "check_mtime_and_etag", "check_mtime_and_additional_checksum"], default_value_t = DEFAULT_CHECK_SIZE, help_heading = "Update Checking")]
     check_size: bool,
 
     /// Use ETag for update checking.
-    #[arg(long, env, conflicts_with_all = ["enable_versioning", "check_size", "check_mtime_and_etag", "check_mtime_and_additional_checksum", "source_sse_c_key", "target_sse_c_key"], default_value_t = DEFAULT_CHECK_ETAG, help_heading = "Update Checking",)]
+    #[arg(long, conflicts_with_all = ["enable_versioning", "check_size", "check_mtime_and_etag", "check_mtime_and_additional_checksum", "source_sse_c_key", "target_sse_c_key"], default_value_t = DEFAULT_CHECK_ETAG, help_heading = "Update Checking",)]
     check_etag: bool,
 
-    #[arg(long, env, conflicts_with_all = ["enable_versioning", "remove_modified_filter", "check_size", "check_etag", "source_sse_c_key", "target_sse_c_key"], default_value_t = DEFAULT_CHECK_MTIME_AND_ETAG, help_heading = "Update Checking",
+    #[arg(long, conflicts_with_all = ["enable_versioning", "remove_modified_filter", "check_size", "check_etag", "source_sse_c_key", "target_sse_c_key"], default_value_t = DEFAULT_CHECK_MTIME_AND_ETAG, help_heading = "Update Checking",
     long_help=r#"Use the modification time and ETag for update checking.
 If the source modification date is newer, check the ETag.
 "#)]
     check_mtime_and_etag: bool,
 
     /// Use additional checksum for update checking.
-    #[arg(long, env, conflicts_with_all = ["enable_versioning", "check_size", "check_etag", "check_mtime_and_etag", "check_mtime_and_additional_checksum"], value_parser = checksum_algorithm::parse_checksum_algorithm, help_heading = "Update Checking")]
+    #[arg(long, conflicts_with_all = ["enable_versioning", "check_size", "check_etag", "check_mtime_and_etag", "check_mtime_and_additional_checksum"], value_parser = checksum_algorithm::parse_checksum_algorithm, help_heading = "Update Checking")]
     check_additional_checksum: Option<String>,
 
-    #[arg(long, env, conflicts_with_all = ["enable_versioning", "remove_modified_filter", "check_size", "check_etag", "check_mtime_and_etag", "check_additional_checksum"], value_parser = checksum_algorithm::parse_checksum_algorithm, help_heading = "Update Checking",
+    #[arg(long, conflicts_with_all = ["enable_versioning", "remove_modified_filter", "check_size", "check_etag", "check_mtime_and_etag", "check_additional_checksum"], value_parser = checksum_algorithm::parse_checksum_algorithm, help_heading = "Update Checking",
     long_help=r#"Use the modification time and additional checksum for update checking.
 If the source modification date is newer, check the additional checksum.
 "#)]
     check_mtime_and_additional_checksum: Option<String>,
 
     /// Additional checksum algorithm for upload
-    #[arg(long, env, value_parser = checksum_algorithm::parse_checksum_algorithm, help_heading = "Verification")]
+    #[arg(long, value_parser = checksum_algorithm::parse_checksum_algorithm, help_heading = "Verification")]
     additional_checksum_algorithm: Option<String>,
 
-    #[arg(long, env, default_value_t = DEFAULT_FULL_OBJECT_CHECKSUM, help_heading = "Verification", long_help=r#"Use full object checksum for verification. CRC64NVME automatically use full object checksum.
+    #[arg(long, default_value_t = DEFAULT_FULL_OBJECT_CHECKSUM, help_heading = "Verification", long_help=r#"Use full object checksum for verification. CRC64NVME automatically use full object checksum.
 This option cannot be used with SHA1/SHA256/SHA512/MD5/XXHASH128/XXHASH3/XXHASH64 additional checksum."#)]
     full_object_checksum: bool,
 
     /// Enable additional checksum for download
-    #[arg(long, env, default_value_t = DEFAULT_ENABLE_ADDITIONAL_CHECKSUM, help_heading = "Verification")]
+    #[arg(long, default_value_t = DEFAULT_ENABLE_ADDITIONAL_CHECKSUM, help_heading = "Verification")]
     enable_additional_checksum: bool,
 
     /// Disable default additional checksum(CRC64NVME), this option automatically enabled when source-endpoint-url or target-endpoint-url is specified.
-    #[arg(long, env, default_value_t = DEFAULT_DISABLE_DEFAULT_CHECKSUM, help_heading = "Verification")]
+    #[arg(long, default_value_t = DEFAULT_DISABLE_DEFAULT_CHECKSUM, help_heading = "Verification")]
     disable_default_checksum: bool,
 
     /// Disable multipart upload verification with ETag/additional checksum.
-    #[arg(long, env, default_value_t = DEFAULT_DISABLE_MULTIPART_VERIFY, help_heading = "Verification")]
+    #[arg(long, default_value_t = DEFAULT_DISABLE_MULTIPART_VERIFY, help_heading = "Verification")]
     disable_multipart_verify: bool,
 
     /// Disable ETag verification.
-    #[arg(long, env, default_value_t = DEFAULT_DISABLE_ETAG_VERIFY, help_heading = "Verification")]
+    #[arg(long, default_value_t = DEFAULT_DISABLE_ETAG_VERIFY, help_heading = "Verification")]
     disable_etag_verify: bool,
 
-    #[arg(long, env, default_value_t = DEFAULT_DISABLE_ADDITIONAL_CHECKSUM_VERIFY, help_heading = "Verification",
+    #[arg(long, default_value_t = DEFAULT_DISABLE_ADDITIONAL_CHECKSUM_VERIFY, help_heading = "Verification",
     long_help=r#"Disable additional checksum verification 
 But use additional checksum for upload (The hash value is stored in the target object)."#)]
     disable_additional_checksum_verify: bool,
@@ -533,21 +533,21 @@ It may include multipart upload in progress objects in the listing result."#)]
 A suffix ending in a lowercase b means bits, not bytes (e.g. 64Mib = 8MiB)."#)]
     rate_limit_bandwidth: Option<String>,
 
-    #[arg(long, env, conflicts_with_all = ["auto_chunksize"], default_value = DEFAULT_MULTIPART_THRESHOLD, value_parser = human_bytes::check_human_bytes, help_heading = "Multipart Settings",
+    #[arg(long, conflicts_with_all = ["auto_chunksize"], default_value = DEFAULT_MULTIPART_THRESHOLD, value_parser = human_bytes::check_human_bytes, help_heading = "Multipart Settings",
     long_help=r#"Object size threshold that s3sync uses for multipart upload
 Allow suffixes: MB, MiB, GB, GiB.
 A suffix ending in a lowercase b means bits, not bytes (e.g. 64Mib = 8MiB).
 The larger the size, the larger the memory usage."#)]
     multipart_threshold: String,
 
-    #[arg(long, env, conflicts_with_all = ["auto_chunksize"], default_value = DEFAULT_MULTIPART_CHUNKSIZE, value_parser = human_bytes::check_human_bytes, help_heading = "Multipart Settings",
+    #[arg(long, conflicts_with_all = ["auto_chunksize"], default_value = DEFAULT_MULTIPART_CHUNKSIZE, value_parser = human_bytes::check_human_bytes, help_heading = "Multipart Settings",
     long_help=r#"Chunk size that s3sync uses for multipart upload of individual files
 Allow suffixes: MB, MiB, GB, GiB.
 A suffix ending in a lowercase b means bits, not bytes (e.g. 64Mib = 8MiB).
 The larger the size, the larger the memory usage."#)]
     multipart_chunksize: String,
 
-    #[arg(long, env, conflicts_with_all = ["multipart_threshold", "multipart_chunksize"], default_value_t = DEFAULT_AUTO_CHUNKSIZE, help_heading = "Multipart Settings",
+    #[arg(long, conflicts_with_all = ["multipart_threshold", "multipart_chunksize"], default_value_t = DEFAULT_AUTO_CHUNKSIZE, help_heading = "Multipart Settings",
     long_help=r#"Automatically adjusts a chunk size to match the source or target.
 It takes extra HEAD requests(1 API call per part)."#)]
     auto_chunksize: bool,
@@ -586,17 +586,17 @@ Example: key1=value1,key2=value2"#)]
     metadata: Option<String>,
 
     /// x-amz-website-redirect-location header to set on the target object
-    #[arg(long, env, help_heading = "Metadata/Headers")]
+    #[arg(long, help_heading = "Metadata/Headers")]
     website_redirect: Option<String>,
 
-    #[arg(long, env, default_value_t =  DEFAULT_NO_SYNC_SYSTEM_METADATA, help_heading = "Metadata/Headers",
+    #[arg(long, default_value_t =  DEFAULT_NO_SYNC_SYSTEM_METADATA, help_heading = "Metadata/Headers",
     long_help= r#"Do not sync system metadata
 System metadata: content-disposition, content-encoding, content-language, content-type,
                  cache-control, expires, website-redirect"#)]
     no_sync_system_metadata: bool,
 
     /// Do not sync user-defined metadata.
-    #[arg(long, env, default_value_t =  DEFAULT_NO_SYNC_USER_DEFINED_METADATA, help_heading = "Metadata/Headers")]
+    #[arg(long, default_value_t =  DEFAULT_NO_SYNC_USER_DEFINED_METADATA, help_heading = "Metadata/Headers")]
     no_sync_user_defined_metadata: bool,
 
     #[arg(long, conflicts_with_all = ["disable_tagging", "sync_latest_tagging"], value_parser = tagging::parse_tagging, help_heading = "Tagging",
@@ -607,38 +607,37 @@ Example: key1=value1&key2=value2"#)]
     tagging: Option<String>,
 
     /// Do not copy tagging.
-    #[arg(long, env, default_value_t = DEFAULT_DISABLE_TAGGING, help_heading = "Tagging")]
+    #[arg(long, default_value_t = DEFAULT_DISABLE_TAGGING, help_heading = "Tagging")]
     disable_tagging: bool,
 
-    #[arg(long, env, conflicts_with_all = ["enable_versioning", "disable_tagging"], default_value_t = DEFAULT_SYNC_LATEST_TAGGING, help_heading = "Tagging",
+    #[arg(long, conflicts_with_all = ["enable_versioning", "disable_tagging"], default_value_t = DEFAULT_SYNC_LATEST_TAGGING, help_heading = "Tagging",
     long_help=r#"Copy the latest tagging from the source if necessary.
 If this option is enabled, the --remove-modified-filter and
 --head-each-target options are automatically enabled."#)]
     sync_latest_tagging: bool,
 
-    #[arg(long, env, default_value_t = DEFAULT_ENABLE_SYNC_OBJECT_ANNOTATION, help_heading = "Object Annotation",
+    #[arg(long, default_value_t = DEFAULT_ENABLE_SYNC_OBJECT_ANNOTATION, help_heading = "Object Annotation",
     long_help=r#"Copy object annotations from the source if necessary.
 If this option is enabled, extra API calls are required."#)]
     enable_sync_object_annotations: bool,
 
-    #[arg(long, env, default_value_t = DEFAULT_DISABLE_CHECK_ANNOTATION_ETAG, help_heading = "Object Annotation",
+    #[arg(long, default_value_t = DEFAULT_DISABLE_CHECK_ANNOTATION_ETAG, help_heading = "Object Annotation",
     long_help=r#"Don't use ETag for update annotation checking"#)]
     disable_check_annotation_etag: bool,
 
-    #[arg(long, env, default_value_t = DEFAULT_SYNC_LATEST_OBJECT_ANNOTATION, conflicts_with_all = ["enable_versioning", "enable_sync_object_annotations"], help_heading = "Object Annotation",
+    #[arg(long, default_value_t = DEFAULT_SYNC_LATEST_OBJECT_ANNOTATION, conflicts_with_all = ["enable_versioning", "enable_sync_object_annotations"], help_heading = "Object Annotation",
     long_help=r#"Copy the latest object annotation from the source if necessary.
 If this option is enabled, the --remove-modified-filter and
 --head-each-target options are automatically enabled. And extra API calls are required."#)]
     sync_latest_object_annotations: bool,
 
-    #[arg(long, env, conflicts_with_all = ["delete", "head_each_target", "remove_modified_filter"], default_value_t = DEFAULT_ENABLE_VERSIONING, help_heading = "Versioning",
+    #[arg(long, conflicts_with_all = ["delete", "head_each_target", "remove_modified_filter"], default_value_t = DEFAULT_ENABLE_VERSIONING, help_heading = "Versioning",
     long_help=r#"Sync all version objects in the source storage to the target versioning storage.
  "#)]
     enable_versioning: bool,
 
     #[arg(
         long,
-        env,
         value_parser = parse_rfc3339_utc,
         conflicts_with_all = ["delete", "head_each_target", "enable_versioning", "check_etag", "check_mtime_and_etag", "check_size", "check_mtime_and_additional_checksum"],
         help_heading = "Versioning",
@@ -712,7 +711,6 @@ Example: 2025-07-16T12:00:00Z"#
 
     #[arg(
         long,
-        env,
         default_value_t = DEFAULT_REPORT_SYNC_STATUS,
         conflicts_with_all = ["dry_run", "delete", "enable_versioning", "head_each_target", "point_in_time"],
         help_heading = "Reporting",
@@ -724,7 +722,6 @@ For more precise control, use with --auto-chunksize."#
 
     #[arg(
         long,
-        env,
         default_value_t = DEFAULT_REPORT_METADATA_SYNC_STATUS,
         requires = "report_sync_status",
         help_heading = "Reporting",
@@ -737,7 +734,6 @@ Note: s3sync generated user-defined metadata(s3sync_origin_version_id/s3sync_ori
 
     #[arg(
         long,
-        env,
         default_value_t = DEFAULT_REPORT_TAGGING_SYNC_STATUS,
         requires = "report_sync_status",
         help_heading = "Reporting",
@@ -748,7 +744,6 @@ It must be used with --report-sync-status."#
 
     #[arg(
         long,
-        env,
         default_value_t = DEFAULT_REPORT_ANNOTATIONS_SYNC_STATUS,
         requires = "report_sync_status",
         help_heading = "Reporting",
@@ -758,24 +753,23 @@ It must be used with --report-sync-status."#
     report_annotations_sync_status: bool,
 
     /// Show trace as json format.
-    #[arg(long, env, default_value_t = DEFAULT_JSON_TRACING, help_heading = "Tracing/Logging")]
+    #[arg(long, default_value_t = DEFAULT_JSON_TRACING, help_heading = "Tracing/Logging")]
     json_tracing: bool,
 
     /// Enable aws sdk tracing.
-    #[arg(long, env, default_value_t = DEFAULT_AWS_SDK_TRACING, help_heading = "Tracing/Logging")]
+    #[arg(long, default_value_t = DEFAULT_AWS_SDK_TRACING, help_heading = "Tracing/Logging")]
     aws_sdk_tracing: bool,
 
     /// Show span event tracing.
-    #[arg(long, env, default_value_t = DEFAULT_SPAN_EVENTS_TRACING, help_heading = "Tracing/Logging")]
+    #[arg(long, default_value_t = DEFAULT_SPAN_EVENTS_TRACING, help_heading = "Tracing/Logging")]
     span_events_tracing: bool,
 
     /// Disable ANSI terminal colors.
-    #[arg(long, env, default_value_t = DEFAULT_DISABLE_COLOR_TRACING, help_heading = "Tracing/Logging")]
+    #[arg(long, default_value_t = DEFAULT_DISABLE_COLOR_TRACING, help_heading = "Tracing/Logging")]
     disable_color_tracing: bool,
 
     #[arg(
         long,
-        env,
         default_value_t = DEFAULT_TRACING_STDERR,
         help_heading = "Tracing/Logging",
         long_help = r#"Output all tracing to stderr. By default, tracing messages are written to stdout."#
@@ -783,26 +777,25 @@ It must be used with --report-sync-status."#
     tracing_stderr: bool,
 
     /// Maximum retry attempts that s3sync retry handler use
-    #[arg(long, env, default_value_t = DEFAULT_AWS_MAX_ATTEMPTS, value_name = "max_attempts", help_heading = "Retry Options")]
+    #[arg(long, default_value_t = DEFAULT_AWS_MAX_ATTEMPTS, value_name = "max_attempts", help_heading = "Retry Options")]
     aws_max_attempts: u32,
 
-    #[arg(long, env, default_value_t = DEFAULT_INITIAL_BACKOFF_MILLISECONDS, value_name = "initial_backoff", help_heading = "Retry Options",
+    #[arg(long, default_value_t = DEFAULT_INITIAL_BACKOFF_MILLISECONDS, value_name = "initial_backoff", help_heading = "Retry Options",
     long_help=r#"A multiplier value used when calculating backoff times as part of an exponential backoff with jitter strategy.
 "#)]
     initial_backoff_milliseconds: u64,
 
     /// Maximum force retry attempts that s3sync retry handler use
-    #[arg(long, env, default_value_t = DEFAULT_FORCE_RETRY_COUNT, help_heading = "Retry Options")]
+    #[arg(long, default_value_t = DEFAULT_FORCE_RETRY_COUNT, help_heading = "Retry Options")]
     force_retry_count: u32,
 
-    #[arg(long, env, default_value_t = DEFAULT_FORCE_RETRY_INTERVAL_MILLISECONDS, value_name = "force_retry_interval", help_heading = "Retry Options",
+    #[arg(long, default_value_t = DEFAULT_FORCE_RETRY_INTERVAL_MILLISECONDS, value_name = "force_retry_interval", help_heading = "Retry Options",
     long_help=r#"Sleep interval (milliseconds) between s3sync force retries on error.
 "#)]
     force_retry_interval_milliseconds: u64,
 
     #[arg(
         long,
-        env,
         value_name = "operation_timeout",
         help_heading = "Timeout Options",
         long_help = r#"Operation timeout (milliseconds). For details, see the AWS SDK for Rust TimeoutConfig documentation.
@@ -812,7 +805,6 @@ The default has no timeout."#
 
     #[arg(
         long,
-        env,
         value_name = "operation_attempt_timeout",
         help_heading = "Timeout Options",
         long_help = r#"Operation attempt timeout (milliseconds). For details, see the AWS SDK for Rust TimeoutConfig documentation.
@@ -822,7 +814,6 @@ The default has no timeout."#
 
     #[arg(
         long,
-        env,
         value_name = "connect_timeout",
         help_heading = "Timeout Options",
         long_help = r#"Connect timeout (milliseconds).The default has AWS SDK default timeout (Currently 3100 milliseconds).
@@ -832,7 +823,6 @@ The default has no timeout."#
 
     #[arg(
         long,
-        env,
         value_name = "read_timeout",
         help_heading = "Timeout Options",
         long_help = r#"Read timeout (milliseconds). The default has no timeout."#
@@ -840,14 +830,14 @@ The default has no timeout."#
     read_timeout_milliseconds: Option<u64>,
 
     /// Treat warnings as errors(except for the case of ETag/checksum mismatch, etc.).
-    #[arg(long, env, default_value_t = DEFAULT_WARN_AS_ERROR, help_heading = "Advanced")]
+    #[arg(long, default_value_t = DEFAULT_WARN_AS_ERROR, help_heading = "Advanced")]
     warn_as_error: bool,
 
     /// Ignore symbolic links.
-    #[arg(long, env, default_value_t = DEFAULT_IGNORE_SYMLINKS, help_heading = "Advanced")]
+    #[arg(long, default_value_t = DEFAULT_IGNORE_SYMLINKS, help_heading = "Advanced")]
     ignore_symlinks: bool,
 
-    #[arg(long, env, conflicts_with_all = ["enable_versioning"], default_value_t = DEFAULT_HEAD_EACH_TARGET, help_heading = "Advanced",
+    #[arg(long, conflicts_with_all = ["enable_versioning"], default_value_t = DEFAULT_HEAD_EACH_TARGET, help_heading = "Advanced",
     long_help=r#"HeadObject is used to check whether an object has been modified in the target storage.
 It reduces the possibility of race condition issue"#)]
     head_each_target: bool,
@@ -859,41 +849,41 @@ Valid choices: private | public-read | public-read-write | authenticated-read | 
     acl: Option<String>,
 
     /// Do not try to guess the mime type of local file.
-    #[arg(long, env, default_value_t = DEFAULT_NO_GUESS_MIME_TYPE, help_heading = "Advanced")]
+    #[arg(long, default_value_t = DEFAULT_NO_GUESS_MIME_TYPE, help_heading = "Advanced")]
     no_guess_mime_type: bool,
 
     /// Maximum number of objects returned in a single list object request
-    #[arg(long, env, default_value_t = DEFAULT_MAX_KEYS, value_parser = clap::value_parser!(i32).range(1..=32767), help_heading = "Advanced")]
+    #[arg(long, default_value_t = DEFAULT_MAX_KEYS, value_parser = clap::value_parser!(i32).range(1..=32767), help_heading = "Advanced")]
     max_keys: i32,
 
     /// Put last modified of the source to metadata.
-    #[arg(long, env, default_value_t = DEFAULT_PUT_LAST_MODIFIED_METADATA, help_heading = "Advanced")]
+    #[arg(long, default_value_t = DEFAULT_PUT_LAST_MODIFIED_METADATA, help_heading = "Advanced")]
     put_last_modified_metadata: bool,
 
-    #[arg(long, env, value_name = "SHELL", value_parser = clap_complete::shells::Shell::from_str, help_heading = "Advanced",
+    #[arg(long, value_name = "SHELL", value_parser = clap_complete::shells::Shell::from_str, help_heading = "Advanced",
     long_help=r#"Generate a auto completions script.
 Valid choices: bash, fish, zsh, powershell, elvish."#)]
     auto_complete_shell: Option<clap_complete::shells::Shell>,
 
     /// Disable stalled stream protection.
-    #[arg(long, env, default_value_t = DEFAULT_DISABLE_STALLED_STREAM_PROTECTION, help_heading = "Advanced")]
+    #[arg(long, default_value_t = DEFAULT_DISABLE_STALLED_STREAM_PROTECTION, help_heading = "Advanced")]
     disable_stalled_stream_protection: bool,
 
     /// Disable payload signing for object uploads.
-    #[arg(long, env, default_value_t = DEFAULT_DISABLE_PAYLOAD_SIGNING, help_heading = "Advanced")]
+    #[arg(long, default_value_t = DEFAULT_DISABLE_PAYLOAD_SIGNING, help_heading = "Advanced")]
     disable_payload_signing: bool,
 
-    #[arg(long, env, default_value_t = DEFAULT_DISABLE_CONTENT_MD5_HEADER, help_heading = "Advanced",
+    #[arg(long, default_value_t = DEFAULT_DISABLE_CONTENT_MD5_HEADER, help_heading = "Advanced",
     long_help=r#"Disable Content-MD5 header for object uploads. It disables the ETag verification for the uploaded object.
 "#)]
     disable_content_md5_header: bool,
 
-    #[arg(long, env, default_value_t = DEFAULT_DISABLE_EXPRESS_ONE_ZONE_ADDITIONAL_CHECKSUM, help_heading = "Advanced",
+    #[arg(long, default_value_t = DEFAULT_DISABLE_EXPRESS_ONE_ZONE_ADDITIONAL_CHECKSUM, help_heading = "Advanced",
     long_help=r#"Disable default additional checksum verification in Express One Zone storage class.
  "#)]
     disable_express_one_zone_additional_checksum: bool,
 
-    #[arg(long, env, requires = "delete", default_value_t = DEFAULT_DELETE_EXCLUDED, help_heading = "Advanced",
+    #[arg(long, requires = "delete", default_value_t = DEFAULT_DELETE_EXCLUDED, help_heading = "Advanced",
     long_help=r#"When used in combination with --delete options, supplied --filter-exclude-regex patterns will not prevent an object from being deleted.
 "#)]
     delete_excluded: bool,
@@ -902,11 +892,11 @@ Valid choices: bash, fish, zsh, powershell, elvish."#)]
 This is for like an optimistic lock."#)]
     if_match: bool,
 
-    #[arg(long, env, conflicts_with_all = ["enable_versioning", "point_in_time"], requires = "server_side_copy", default_value_t = DEFAULT_COPY_SOURCE_IF_MATCH, help_heading = "Advanced", long_help=r#"Add an x-amz-copy-source-if-match header for CopyObject/UploadPartCopy requests.
+    #[arg(long, conflicts_with_all = ["enable_versioning", "point_in_time"], requires = "server_side_copy", default_value_t = DEFAULT_COPY_SOURCE_IF_MATCH, help_heading = "Advanced", long_help=r#"Add an x-amz-copy-source-if-match header for CopyObject/UploadPartCopy requests.
 This is for like an optimistic lock."#)]
     copy_source_if_match: bool,
 
-    #[arg(long, env, default_value_t = DEFAULT_DISABLE_MULTIPART_SOURCE_IF_MATCH, help_heading = "Advanced",
+    #[arg(long, default_value_t = DEFAULT_DISABLE_MULTIPART_SOURCE_IF_MATCH, help_heading = "Advanced",
     long_help=r#"Do not pin the source reads of a multipart transfer to the ETag of the first chunk.
 By default, the ranged GetObject requests for parts 2..N (and the UploadPartCopy requests with
 --server-side-copy) are sent with If-Match (x-amz-copy-source-if-match) of the first chunk's ETag, so
@@ -924,17 +914,16 @@ This is for like an optimistic lock."#)]
     if_none_match: bool,
 
     /// Don't delete more than a specified number of objects
-    #[arg(long, env, requires = "delete", value_parser = clap::value_parser!(u64).range(1..), help_heading = "Advanced")]
+    #[arg(long, requires = "delete", value_parser = clap::value_parser!(u64).range(1..), help_heading = "Advanced")]
     max_delete: Option<u64>,
 
     /// Suppress warnings related to Amazon S3 Glacier storage class objects during GetObject requests
-    #[arg(long, env, default_value_t = DEFAULT_IGNORE_GLACIER_WARNINGS, help_heading = "Advanced")]
+    #[arg(long, default_value_t = DEFAULT_IGNORE_GLACIER_WARNINGS, help_heading = "Advanced")]
     ignore_glacier_warnings: bool,
 
     #[cfg(feature = "lua_support")]
     #[arg(
         long,
-        env,
         help_heading = "Lua scripting support",
         value_parser = file_exist::is_file_exist,
         long_help = r#"Path to the Lua script that is executed as preprocess callback"#
@@ -944,7 +933,6 @@ This is for like an optimistic lock."#)]
     #[cfg(feature = "lua_support")]
     #[arg(
         long,
-        env,
         help_heading = "Lua scripting support",
         value_parser = file_exist::is_file_exist,
         long_help = r#"Path to the Lua script that is executed as event callback"#
@@ -954,7 +942,6 @@ This is for like an optimistic lock."#)]
     #[cfg(feature = "lua_support")]
     #[arg(
         long,
-        env,
         help_heading = "Lua scripting support",
         value_parser = file_exist::is_file_exist,
         long_help = r#"Path to the Lua script that is executed as filter callback"#
@@ -962,11 +949,11 @@ This is for like an optimistic lock."#)]
     filter_callback_lua_script: Option<String>,
 
     #[cfg(feature = "lua_support")]
-    #[arg(long, env, conflicts_with_all = ["allow_lua_unsafe_vm"], default_value_t = DEFAULT_ALLOW_LUA_OS_LIBRARY, help_heading = "Lua scripting support", long_help="Allow Lua OS and I/O library functions in the Lua script.")]
+    #[arg(long, conflicts_with_all = ["allow_lua_unsafe_vm"], default_value_t = DEFAULT_ALLOW_LUA_OS_LIBRARY, help_heading = "Lua scripting support", long_help="Allow Lua OS and I/O library functions in the Lua script.")]
     allow_lua_os_library: bool,
 
     #[cfg(feature = "lua_support")]
-    #[arg(long, env, default_value = DEFAULT_LUA_VM_MEMORY_LIMIT, value_parser = human_bytes::check_human_bytes_without_limit, help_heading = "Lua scripting support",
+    #[arg(long, default_value = DEFAULT_LUA_VM_MEMORY_LIMIT, value_parser = human_bytes::check_human_bytes_without_limit, help_heading = "Lua scripting support",
     long_help=r#"Memory limit for the Lua VM. Allow suffixes: KB, KiB, MB, MiB, GB, GiB.
 A suffix ending in a lowercase b means bits, not bytes (e.g. 8Mb = 1MB).
 Zero means no limit.
@@ -974,14 +961,14 @@ If the memory limit is exceeded, the whole process will be terminated."#)]
     lua_vm_memory_limit: String,
 
     #[cfg(feature = "lua_support")]
-    #[arg(long, env, default_value = DEFAULT_LUA_CALLBACK_TIMEOUT_MILLISECONDS, value_parser = clap::value_parser!(u64), help_heading = "Lua scripting support",
+    #[arg(long, default_value = DEFAULT_LUA_CALLBACK_TIMEOUT_MILLISECONDS, value_parser = clap::value_parser!(u64), help_heading = "Lua scripting support",
     long_help=r#"Timeout in milliseconds for Lua callback execution.
 Zero means no timeout.
 If the timeout is exceeded, the callback will be terminated with an error."#)]
     lua_callback_timeout_milliseconds: u64,
 
     #[cfg(feature = "lua_support")]
-    #[arg(long, env, conflicts_with_all = ["allow_lua_os_library"], default_value_t = DEFAULT_ALLOW_LUA_UNSAFE_VM, help_heading = "Dangerous",
+    #[arg(long, conflicts_with_all = ["allow_lua_os_library"], default_value_t = DEFAULT_ALLOW_LUA_UNSAFE_VM, help_heading = "Dangerous",
     long_help=r#"Allow unsafe Lua VM functions in the Lua script.
 It allows the Lua script to load unsafe standard libraries or C modules."#)]
     allow_lua_unsafe_vm: bool,
@@ -1627,8 +1614,7 @@ impl CLIArgs {
         }
 
         // These options enable --head-each-target implicitly, which conflicts with
-        // --point-in-time. They are checked by value, not with clap's conflicts_with_all, because
-        // clap treats a value from an environment variable as present even when it is false.
+        // --point-in-time.
         if self.sync_latest_tagging || self.sync_latest_object_annotations {
             return Err(POINT_IN_TIME_SPECIFIED_WITH_SYNC_LATEST_OPTION.to_string());
         }
@@ -1643,9 +1629,7 @@ impl CLIArgs {
 
         // The report compares the ETag, or the additional checksum of
         // --check-additional-checksum, of every object. A size check reports nothing, and a
-        // check that starts from the modification time is not what the report compares. They
-        // are checked by value, not with clap's conflicts_with_all, because clap treats a value
-        // from an environment variable as present even when it is false.
+        // check that starts from the modification time is not what the report compares.
         if self.check_size || self.check_mtime_and_additional_checksum.is_some() {
             return Err(REPORT_SYNC_STATUS_SPECIFIED_WITH_UNSUPPORTED_CHECK.to_string());
         }
