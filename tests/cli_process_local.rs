@@ -128,3 +128,79 @@ fn local_to_local_sync_warning_exit_code() {
 
     assert_eq!(output.status.code(), Some(3));
 }
+
+/// Run a local-to-local sync with the environment variables, and return the output and whether the
+/// object was transferred.
+fn sync_with_env(envs: &[(&str, &str)]) -> (std::process::Output, bool) {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let source = temp_dir.path().join("source");
+    let target = temp_dir.path().join("target");
+    fs::create_dir_all(&source).unwrap();
+    fs::create_dir_all(&target).unwrap();
+    fs::write(source.join("data.dat"), b"hello world").unwrap();
+
+    let output = s3sync_command()
+        .envs(envs.iter().copied())
+        .arg("--allow-both-local-storage")
+        .arg(source.to_str().unwrap())
+        .arg(target.to_str().unwrap())
+        .output()
+        .unwrap();
+
+    (output, target.join("data.dat").exists())
+}
+
+#[test]
+fn removed_env_vars_exit_with_error() {
+    let (output, transferred) = sync_with_env(&[
+        ("MAX_DELETE", "10"),
+        ("FILTER_EXCLUDE_REGEX", "secret-pattern"),
+    ]);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!transferred);
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("MAX_DELETE (--max-delete)"), "{stderr}");
+    assert!(
+        stderr.contains("FILTER_EXCLUDE_REGEX (--filter-exclude-regex)"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("secret-pattern"), "{stderr}");
+}
+
+#[test]
+fn removed_env_var_with_empty_value_exits_with_error() {
+    let (output, transferred) = sync_with_env(&[("FILTER_INCLUDE_REGEX", "")]);
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!transferred);
+}
+
+#[test]
+fn auto_complete_shell_ignores_removed_env_vars() {
+    let output = s3sync_command()
+        .env("MAX_DELETE", "10")
+        .args(["--auto-complete-shell", "bash"])
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!output.stdout.is_empty());
+}
+
+#[test]
+fn supported_and_aws_sdk_env_vars_are_accepted() {
+    let (output, transferred) = sync_with_env(&[
+        ("WORKER_SIZE", "4"),
+        // Read by the AWS SDK.
+        ("AWS_CONFIG_FILE", "/nonexistent/config"),
+        ("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent/credentials"),
+        // Ignored, because it is often set for other tools.
+        ("AWS_MAX_ATTEMPTS", "5"),
+    ]);
+
+    assert!(output.status.success());
+    assert!(transferred);
+}

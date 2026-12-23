@@ -36,6 +36,7 @@ use std::sync::Arc;
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 
+mod removed_env;
 mod tests;
 mod value_parser;
 
@@ -1924,6 +1925,10 @@ impl TryFrom<CLIArgs> for Config {
     type Error = String;
 
     fn try_from(value: CLIArgs) -> Result<Self, Self::Error> {
+        // Generating a completion script syncs nothing, and shell profiles may run it.
+        if value.auto_complete_shell.is_none() {
+            removed_env::check_removed_env_vars(|name| std::env::var_os(name))?;
+        }
         value.validate_storage_config()?;
 
         let original_cloned_value = value.clone();

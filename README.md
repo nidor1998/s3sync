@@ -247,7 +247,10 @@ correctly.
       `--aws-config-file` and `--aws-shared-credentials-file`): AWS Configuration, Source Options, Target Options,
       Performance and Encryption. `AWS_CONFIG_FILE` and `AWS_SHARED_CREDENTIALS_FILE` are read by the AWS SDK.  
       The other options must be specified on the command line, so that a variable set for another purpose cannot change
-      what s3sync does.
+      what s3sync does.  
+      If a variable that was supported up to v1.66.0 but no longer is (e.g. `MAX_DELETE`, `FILTER_EXCLUDE_REGEX`) is
+      set, s3sync exits with an error, so that it is not silently ignored. The exception is `AWS_MAX_ATTEMPTS`, which is
+      ignored because it is often set for other tools. Use `--aws-max-attempts` instead.
 
 - Multiple platforms support  
   On Linux(x86_64, aarch64), macOS(aarch64, x86_64) and Windows(x86_64, aarch64) are fully tested and supported.  

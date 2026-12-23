@@ -14,14 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read since v1.66.0, and `--aws-config-file` / `--aws-shared-credentials-file`). A variable set for an unrelated
   purpose could silently change what s3sync syncs, verifies or deletes, or run a Lua script. Set the other options on
   the command line instead.
-    - The variables of the other options are now ignored without a warning. Check your environment before updating,
-      especially for `MAX_DELETE` and `FILTER_*` (e.g. `FILTER_EXCLUDE_REGEX`): without them, s3sync may transfer or
-      delete more objects than before.
+    - s3sync now exits with an error (exit code `2`) if a variable that is no longer read (except `AWS_MAX_ATTEMPTS`)
+      is set, whatever its value is, even if the option is also specified on the command line. Ignoring it could
+      make s3sync transfer or delete more objects than before (e.g. without `MAX_DELETE` or `FILTER_EXCLUDE_REGEX`).
+      The error lists the variables to unset and the corresponding options.
+    - The variables that have not been read since v1.66.0 (e.g. `DELETE`, `DRY_RUN`) are still ignored.
     - The options in the following sections are no longer read from environment variables: General, Filtering,
       Update Checking, Verification, Multipart Settings, Metadata/Headers, Tagging, Object Annotation, Versioning,
       Reporting, Tracing/Logging, Retry Options, Timeout Options, Advanced, Lua scripting support and Dangerous.
     - `RUST_LOG` and the environment variables of the AWS SDK (e.g. `AWS_PROFILE`) are not affected, except
-      `AWS_MAX_ATTEMPTS`, which is now ignored. Use `--aws-max-attempts` instead.
+      `AWS_MAX_ATTEMPTS`, which is now ignored without an error, because it is often set for other tools. Use
+      `--aws-max-attempts` instead (default: `10`).
     - `AWS_CONFIG_FILE` / `AWS_SHARED_CREDENTIALS_FILE` are no longer read into `--aws-config-file` /
       `--aws-shared-credentials-file`. The AWS SDK still reads them, as the AWS CLI does: `~` is expanded, and a
       missing file is ignored. Before, with `--source-profile` / `--target-profile`, s3sync read the path as is and
