@@ -5,7 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.67.0] - 2026-12-24
+
+### Fixed
+
+- Fixed the sync failing with `--server-side-copy` when a source object is archived (e.g. in Glacier Flexible
+  Retrieval or Deep Archive, and not restored). The failed `CopyObject` / `UploadPartCopy` was not recognized as a
+  Glacier `InvalidObjectState`, so the sync exited with an error even with `--ignore-glacier-warnings`. Such an object
+  is now skipped with a warning (an error with `--warn-as-error`), or silently with `--ignore-glacier-warnings`, as
+  without `--server-side-copy`.
+- Fixed `--aws-config-file` / `--aws-shared-credentials-file` being ignored without `--source-profile` /
+  `--target-profile`. The endpoint URL, the region and the credentials were silently read from the default files
+  (`~/.aws/config`, `~/.aws/credentials`) instead, so s3sync could sync or delete objects in a different storage
+  than intended. The custom files are now read with any credential, as `AWS_CONFIG_FILE` /
+  `AWS_SHARED_CREDENTIALS_FILE` are: without a profile, the profile in `AWS_PROFILE` (otherwise `default`) is used.
+  If you pass these options without a profile, check that profile in the custom files before updating.
 
 ### Changed
 
@@ -30,20 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
       `--aws-shared-credentials-file`. The AWS SDK still reads them, as the AWS CLI does: `~` is expanded, and a
       missing file is ignored. Before, with `--source-profile` / `--target-profile`, s3sync read the path as is and
       failed if the file did not exist.
-
-### Fixed
-
-- Fixed the sync failing with `--server-side-copy` when a source object is archived (e.g. in Glacier Flexible
-  Retrieval or Deep Archive, and not restored). The failed `CopyObject` / `UploadPartCopy` was not recognized as a
-  Glacier `InvalidObjectState`, so the sync exited with an error even with `--ignore-glacier-warnings`. Such an object
-  is now skipped with a warning (an error with `--warn-as-error`), or silently with `--ignore-glacier-warnings`, as
-  without `--server-side-copy`.
-- Fixed `--aws-config-file` / `--aws-shared-credentials-file` being ignored without `--source-profile` /
-  `--target-profile`. The endpoint URL, the region and the credentials were silently read from the default files
-  (`~/.aws/config`, `~/.aws/credentials`) instead, so s3sync could sync or delete objects in a different storage
-  than intended. The custom files are now read with any credential, as `AWS_CONFIG_FILE` /
-  `AWS_SHARED_CREDENTIALS_FILE` are: without a profile, the profile in `AWS_PROFILE` (otherwise `default`) is used.
-  If you pass these options without a profile, check the `default` profile of the custom files before updating.
+- Updated dependencies
 
 ## [1.66.0] - 2026-12-21
 
