@@ -19,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`~/.aws/config`, `~/.aws/credentials`) instead, so s3sync could sync or delete objects in a different storage
   than intended. The custom files are now read with any credential, as `AWS_CONFIG_FILE` /
   `AWS_SHARED_CREDENTIALS_FILE` are: without a profile, the profile in `AWS_PROFILE` (otherwise `default`) is used.
-  If you pass these options without a profile, check the `default` profile of the custom files before updating.
+  If you pass these options without a profile, check that profile in the custom files before updating.
 
 ### Changed
 
