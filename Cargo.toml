@@ -1,6 +1,6 @@
 [package]
 name = "s3sync"
-version = "1.66.0"
+version = "1.67.0"
 edition = "2024"
 authors = ["nidor1998 <nidor1998@gmail.com>"]
 description = "Reliable, flexible, and fast synchronization tool for S3."
@@ -55,7 +55,7 @@ simple_moving_average = "1.0.2"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["parsing"] }
-tokio = { version = "1.54.2", features = ["full"] }
+tokio = { version = "1.55.0", features = ["full"] }
 tokio-util = "0.7.20"
 twox-hash = { version = "2.1.5", default-features = false, features = ["std", "xxhash64", "xxhash3_64", "xxhash3_128"] }
 tracing = "0.1.45"
@@ -76,7 +76,7 @@ zeroize_derive = "1.5.0"
 mlua = { version = "0.12.3", features = ["lua55", "async", "send", "vendored"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 
 [dev-dependencies]
 nix = { version = "0.32.0", features = ["user", "process", "signal"] }
